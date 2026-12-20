@@ -1,4 +1,4 @@
-"""Monthly statements and group totals (FR-INV-3, FR-INV-5, FR-INV-7).
+"""Statements and group totals, for each invoice (FR-INV-3, FR-INV-5, FR-INV-7).
 
 A statement covers the window since the previous invoice was generated, so the
 closing balance is always the opening balance plus the window's entries. If a

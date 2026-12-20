@@ -94,6 +94,7 @@ Task: T<NN> · Stories: US-x.y · Depends on: #<PR>
 | T55 | Joining a session survives a card Telegram can't update | `fix/t55-join-card-refresh` | E4 | T54 | ✅ | [#88](https://github.com/matchastack/splitwise-badminton/pull/88) |
 | T56 | `/invoice_preview` | `claude/awesome-bohr-g30owz` | E7 | T33, T52 | ✅ | [#89](https://github.com/matchastack/splitwise-badminton/pull/89) |
 | T57 | `/upcoming` links to each attendance card | `claude/bold-hamilton-owyni1` | E2 | T29, T54 | ✅ | [#90](https://github.com/matchastack/splitwise-badminton/pull/90) |
+| T58 | Invoice when a shuttle batch is finished | `claude/gifted-goodall-rhqkiw` | E7 | T41, T52, T56 | ✅ | [#91](https://github.com/matchastack/splitwise-badminton/pull/91) |
 
 The domain tasks (T08–T13) are pure code with no I/O, so they can be built in parallel with T02–T07.
 
@@ -484,6 +485,18 @@ The domain tasks (T08–T13) are pure code with no I/O, so they can be built in 
   - `generate_invoice` now builds on `plan_invoice`, which works out the summary and settle-up lines without writing, and `send_statements` on `statements`, so the preview and the real run can't drift apart.
   - Requirements: FR-INV-8, §6.1, US-7.6. README: the checklist and *Commands*.
 - **Done when:** tests show the preview's card matching what `/invoice` then posts, nothing saved or sent (including carry-over), the month picked early in a month, everyone square, a month already invoiced, the statement recipients, and refusal for non-admins and in the group.
+
+### T58 · Invoice when a shuttle batch is finished
+`claude/gifted-goodall-rhqkiw` · Stories US-7.1, US-7.4, US-7.6, US-2.2, US-8.5 · FR-INV-1, FR-INV-3, FR-INV-5, FR-INV-6, FR-INV-8, FR-SH-2, FR-SH-3, FR-SH-7, FR-OPS-2 · Depends on T41, T52, T56
+- **Scope:** from the owner. Instead of a monthly invoice, the invoice is sent whenever a shuttle batch is finished: each tube used up is a natural point to settle up, and its split is known then.
+  - `/shuttle_finished` posts the invoice straight after the finished batch's split. If a session the batch covers is still in progress, the invoice waits until it ends, so the split is final: the tick posts it then, as it does one whose card Telegram failed to post. The tick's monthly step is gone. This one doesn't wait for 10:00 SGT (T52): it follows the admin's own action, like `/invoice`.
+  - `shuttle_batches.invoiced_at` claims a finished batch for the invoice that bills it, so two runs can't both post one. Undoing `/shuttle_finished` releases the claim: the invoice already posted stays, the group is told the next invoice corrects it, and finishing the batch again posts a new one. Migration 0007 marks the batches finished before it as invoiced, so deploying posts nothing; the next finish, or `/invoice`, settles up what's happened since the last monthly invoice.
+  - `/invoice` posts an invoice at any time, taking in any batch finished since the last one, unless a session that batch covers is still on: its own invoice still follows when the session ends. It posts nothing if nothing has changed since the last invoice (no new activity, no correction), which replaces the one-invoice-a-month refusal. `/invoice_preview` follows it.
+  - Runs that make an invoice take turns on a transaction-scoped advisory lock, as the unique period used to make them do, so a repeated `/invoice` can't post two. Undoing a finish takes it too, then clears the batch's claim with its own UPDATE, so a claim made at the same moment can't survive the undo.
+  - Invoices no longer have a month: `invoices.period` stays on the monthly ones only. Cards and statements are named by their day ("Invoice · Sun 20 Dec"), the card says since when its sessions count, and a statement dates its opening balance. `/start`, the command menus and the split footers drop "monthly". `services/monthly.py` becomes `services/invoicing.py`; the month helpers in `timeutil` go.
+  - Also fixes `test_unpaid_lines_are_carried_into_the_next_invoice`, which failed from 1 Dec 2026: its payment was dated by the real clock, after the invoice it was meant to be on.
+  - Requirements: §1.3, §1.4, FR-SH-2, FR-SH-3, FR-SH-7, FR-INV-1, FR-INV-3, FR-INV-5, FR-INV-6, FR-INV-8, FR-OPS-2, §6.1, §6.4, US-2.2, E7, US-7.1, US-7.5. README: the overview, setup steps 7 to 10, moving the bot, and *Commands*.
+- **Done when:** tests cover the invoice following a finish, one finished during a session it covers waiting for the session to end, the tick posting an invoice Telegram refused, two runs claiming a batch at once, two `/invoice` runs at once, undoing a finish with its invoice posted or still waiting, or while a run claims it, finishing again after an undo, `/invoice` leaving a batch whose session is on to its own invoice and refusing to repeat the last invoice, the preview, no invoice on the 1st of the month, and the migration's backfill and downgrade.
 
 ## E8 — Admin corrections and transparency
 

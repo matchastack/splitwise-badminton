@@ -21,12 +21,12 @@ MEMBER_COMMANDS: tuple[BotCommand, ...] = (
 ADMIN_COMMANDS: tuple[BotCommand, ...] = (
     *MEMBER_COMMANDS,
     BotCommand("edit", "Correct a session's attendance or bookings"),
-    BotCommand("shuttle_finished", "Finish the current shuttle batch"),
+    BotCommand("shuttle_finished", "Finish the current shuttle batch and invoice it"),
     BotCommand("shuttle_edit", "Correct a shuttle batch"),
     BotCommand("settle", "Record a payment made outside the bot"),
     BotCommand("addmember", "Add a member who isn't on Telegram"),
     BotCommand("members", "List, rename or deactivate members"),
-    BotCommand("invoice", "Generate the monthly invoice now"),
+    BotCommand("invoice", "Post an invoice now, without finishing a batch"),
     BotCommand("invoice_preview", "See what /invoice would post, without posting it"),
 )
 

@@ -24,7 +24,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         name = member.display_name
         await db.commit()
     await update.effective_message.reply_text(
-        f"👋 Hi <b>{html.escape(name)}</b>! I'll send your monthly statement here.\n\n"
+        f"👋 Hi <b>{html.escape(name)}</b>! I'll send your statement here with each invoice.\n\n"
         "Send me your commands here, and I'll post what you record in the group. For a "
         f"court booking, send /{BOOKING_COMMAND} and then your booking screenshot. "
         "Type /help to see everything I can do."

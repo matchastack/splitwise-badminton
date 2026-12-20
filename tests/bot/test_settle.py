@@ -14,7 +14,7 @@ from tests.fake_telegram import (
     text_update,
     user,
 )
-from tests.services.test_invoice import NOV_1, invoice_for, seed
+from tests.services.test_invoice import NOV_1, invoice_at, seed
 
 
 class SettleCard:
@@ -164,7 +164,7 @@ async def test_same_person_on_both_sides_is_refused(bot: BotHarness) -> None:
 
 async def test_matching_invoice_line_is_marked_paid(bot: BotHarness) -> None:
     await seed(bot)
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
     invoice_card_id = bot.telegram.last("sendMessage").message["message_id"]
     card = await SettleCard(bot).open()
 

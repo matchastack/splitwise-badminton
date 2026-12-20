@@ -1,12 +1,16 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 
+import pytest
 from sqlalchemy import select
+from telegram.error import NetworkError
 
 from badminton.bot.admin import NOT_ADMIN
 from badminton.bot.handlers.shuttle_finish import NOTHING_WAITING
 from badminton.db.models import AuditLog, Session
 from badminton.domain.timeutil import fmt_date, sgt_date, utc_now
+from badminton.services import invoicing
 from badminton.services.repo import load_ledger
+from badminton.services.tick import TickContext
 from tests.bot.attendance_helpers import make_session
 from tests.bot.shuttle_helpers import (
     ALICE,
@@ -18,7 +22,7 @@ from tests.bot.shuttle_helpers import (
     purchase,
     seed_members,
 )
-from tests.conftest import BotHarness
+from tests.conftest import TEST_SETTINGS, BotHarness
 from tests.fake_telegram import GROUP_ID, callback_update, text_update
 
 
@@ -27,6 +31,16 @@ async def finish(bot: BotHarness, start: str = "From the next session on") -> Ca
     await card.tap_starting(start)
     await card.tap_starting("✅")
     return card
+
+
+async def tick(bot: BotHarness, when: datetime) -> None:
+    """The scheduled run's invoice step."""
+    context = TickContext(bot.application.bot, TEST_SETTINGS, bot.sessionmaker, when)
+    await invoicing.invoice_finished_batches(context)
+
+
+def invoice_cards(bot: BotHarness) -> list[str]:
+    return [text for text in bot.telegram.sent_texts(GROUP_ID) if text.startswith("🧾")]
 
 
 async def test_finishing_needs_an_admin_and_a_waiting_batch(bot: BotHarness) -> None:
@@ -57,18 +71,28 @@ async def test_finishing_puts_the_waiting_batch_in_use_and_shows_the_split(
     assert set(card.buttons()) == {f"✅ Finish batch #{old}", "‹ Change", "✖ Cancel"}
     await card.tap(f"✅ Finish batch #{old}")
 
-    assert card.text == f"✅ Batch #{old} is finished; batch #{new} is in use."
-    assert bot.telegram.sent_texts(GROUP_ID)[-1].splitlines() == [
+    assert card.text == (
+        f"✅ Batch #{old} is finished; batch #{new} is in use. Posting the invoice in the group."
+    )
+    split, invoice = bot.telegram.sent_texts(GROUP_ID)[-2:]
+    assert split.splitlines() == [
         f"🏁 <b>Batch #{old} is finished</b>: $80.00 over 5h = $16.00/h",
         "• alice2 3h — $48.00",
         "• bob2 2h — $32.00",
-        "These amounts go on the next monthly invoice.",
+        "These amounts are on the invoice below.",
         "",
         f"🏸 Batch #{new} ($76.79, paid by bob) is in use from the next session.",
     ]
-    batch = (await batches(bot))[-1]
+    assert invoice.splitlines()[:3] == [
+        f"🧾 <b>Invoice · {fmt_date(sgt_date(utc_now()))}</b>",
+        "🏸 2 sessions · court $29.60",
+        f"🏸 Shuttle batch #{old} finished: $80.00 over 5h, bought by alice2",
+    ]
+    finished, batch = await batches(bot)
     assert not batch.waiting
     assert batch.starts_at == batch.opened_at <= utc_now()
+    assert finished.invoiced_at is not None
+    assert batch.invoiced_at is None
     async with bot.sessionmaker() as db:
         ledger = await load_ledger(db, utc_now())
         audit = await db.scalar(select(AuditLog).where(AuditLog.action == "shuttle.finish"))
@@ -97,20 +121,60 @@ async def test_a_second_finish_tap_keeps_the_result(bot: BotHarness) -> None:
         assert len(finished.all()) == 1
 
 
-async def test_split_counts_a_session_in_progress(bot: BotHarness) -> None:
+async def test_a_session_in_progress_counts_and_the_invoice_waits_for_it(
+    bot: BotHarness,
+) -> None:
     ids = await seed_members(bot, "alice2", "frank", "dave")
     old = await add_batch(bot, ids["alice2"], 8000, starts_at=utc_now() - timedelta(days=30))
     await played(bot, 1, [ids["frank"], ids["dave"]])  # 2h, started an hour ago
     await purchase(bot, "76.79")
 
-    await finish(bot)
+    card = await finish(bot)
 
+    assert card.text.endswith("I'll post the invoice once the session in progress ends.")
     assert bot.telegram.sent_texts(GROUP_ID)[-1].splitlines()[:4] == [
         f"🏁 <b>Batch #{old} is finished</b>: $80.00 over 4h = $20.00/h",
         "• frank 2h — $40.00",
         "• dave 2h — $40.00",
-        "These amounts go on the next monthly invoice.",
+        "These amounts go on the invoice, posted once the session in progress ends.",
     ]
+    assert invoice_cards(bot) == []
+
+    await tick(bot, utc_now())  # still playing
+    assert invoice_cards(bot) == []
+
+    await tick(bot, utc_now() + timedelta(hours=1, minutes=15))  # it has ended
+    (invoice,) = invoice_cards(bot)
+    assert f"🏸 Shuttle batch #{old} finished: $80.00 over 4h, bought by alice2" in invoice
+
+
+async def test_an_invoice_telegram_refuses_is_posted_by_the_next_run(
+    bot: BotHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = await seed_members(bot, "alice2")
+    old = await add_batch(bot, ids["alice2"], 8000, starts_at=utc_now() - timedelta(days=30))
+    await played(bot, 300, [ids["alice2"]])
+    await purchase(bot, "76.79")
+
+    async def refused(*_args: object, **_kwargs: object) -> None:
+        raise NetworkError("Bad Gateway")
+
+    monkeypatch.setattr(invoicing, "publish_invoice", refused)
+    card = await finish(bot)
+    monkeypatch.undo()
+
+    # The batch is finished all the same, and its split announced.
+    assert card.text.startswith(f"✅ Batch #{old} is finished")
+    assert bot.telegram.sent_texts(GROUP_ID)[-1].startswith(f"🏁 <b>Batch #{old} is finished")
+    assert invoice_cards(bot) == []
+    finished, in_use = await batches(bot)
+    assert not in_use.waiting
+    assert finished.invoiced_at is None
+
+    await tick(bot, utc_now())
+
+    (invoice,) = invoice_cards(bot)
+    assert f"🏸 Shuttle batch #{old} finished: $80.00 over 2h, bought by alice2" in invoice
 
 
 async def test_last_session_option_moves_it_to_the_new_batch(bot: BotHarness) -> None:
@@ -128,10 +192,20 @@ async def test_last_session_option_moves_it_to_the_new_batch(bot: BotHarness) ->
     async with bot.sessionmaker() as db:
         session = await db.get(Session, last)
     assert batch.starts_at == session.starts_at
-    # That was the only session, so the old batch was never played with.
-    assert bot.telegram.sent_texts(GROUP_ID)[-1].splitlines()[0] == (
+    # That was the only session, so the old batch was never played with. The invoice
+    # follows all the same: the session's court is on it.
+    split, invoice = bot.telegram.sent_texts(GROUP_ID)[-2:]
+    assert split.splitlines()[0] == (
         f"🏁 <b>Batch #{old} is finished</b>: nobody played with it, so it stays with frank."
     )
+    assert invoice.splitlines()[1:] == [
+        "🏸 1 session · court $14.80",
+        "",
+        "<b>Settle up</b>",
+        "• frank → @alice_handle $14.80",  # payer5, who has that @username
+        "",
+        "Tap ✅ once you've paid.",
+    ]
 
 
 async def test_the_first_batch_starts_with_nothing_in_use(bot: BotHarness) -> None:

@@ -181,7 +181,7 @@ async def test_new_price_on_a_finished_batch_resplits_it(bot: BotHarness) -> Non
         f"Recalculated batch #{old}: $60.00 over 5h = $12.00/h",
         "• alice2 3h — $36.00",
         "• bob2 2h — $24.00",
-        "Any difference shows as an adjustment on the next monthly statement.",
+        "Any difference shows as an adjustment on the next statement.",
     ]
     after = await balances(bot)
     assert after[ids["bob2"]] - before[ids["bob2"]] == 800  # $32.00 → $24.00
@@ -275,18 +275,61 @@ async def test_undo_finish_reopens_the_previous_batch(bot: BotHarness) -> None:
     )
     await card.tap("Yes, put it back")
 
-    reopened = (await batches(bot))[-1]
+    in_use_again, reopened = await batches(bot)
     assert reopened.waiting and reopened.starts_at is None
+    assert in_use_again.invoiced_at is None  # finishing it again invoices it again
     async with bot.sessionmaker() as db:
         ledger = await load_ledger(db, utc_now())
     assert ledger.open_batch_id == old
     assert not [e for e in ledger.entries if e.kind is EntryKind.SHUTTLE_PAID]
     assert card.text == f"↩️ Batch #{new} is waiting again."
+    # The finish posted an invoice, which stays.
+    assert bot.telegram.sent_texts(GROUP_ID)[-1] == (
+        f"↩️ Admin undid finishing batch #{old}: it's in use again, and its split is "
+        f"withdrawn. Batch #{new} ($76.79, paid by bob) is waiting again. "
+        "The invoice already posted still includes that split: the next invoice corrects it."
+    )
+    assert (await audit_actions(bot))[-1] == "shuttle.reopen"
+
+
+async def test_finishing_again_after_an_undo_posts_a_new_invoice(bot: BotHarness) -> None:
+    ids = await seed_members(bot, "alice2", "bob2")
+    old = await add_batch(bot, ids["alice2"], 8000, starts_at=utc_now() - timedelta(days=30))
+    await played(bot, 300, [ids["alice2"], ids["bob2"]])
+    await purchase(bot, "76.79", BOB)
+    await finish(bot)
+    new = (await batches(bot))[-1].id
+    card = await open_batch(bot, new)
+    await card.tap("↩️ Undo /shuttle_finished")
+    await card.tap("Yes, put it back")
+
+    await finish(bot)
+
+    invoices = [text for text in bot.telegram.sent_texts(GROUP_ID) if text.startswith("🧾")]
+    assert len(invoices) == 2
+    batch_line = f"🏸 Shuttle batch #{old} finished: $80.00 over 4h, bought by alice2"
+    assert all(batch_line in invoice for invoice in invoices)
+
+
+async def test_undoing_a_finish_whose_invoice_waits_says_nothing_about_it(
+    bot: BotHarness,
+) -> None:
+    ids = await seed_members(bot, "alice2")
+    old = await add_batch(bot, ids["alice2"], 8000, starts_at=utc_now() - timedelta(days=30))
+    await played(bot, 1, [ids["alice2"]])  # still on: the invoice waits for it
+    await purchase(bot, "76.79", BOB)
+    await finish(bot)
+    new = (await batches(bot))[-1].id
+
+    card = await open_batch(bot, new)
+    await card.tap("↩️ Undo /shuttle_finished")
+    await card.tap("Yes, put it back")
+
     assert bot.telegram.sent_texts(GROUP_ID)[-1] == (
         f"↩️ Admin undid finishing batch #{old}: it's in use again, and its split is "
         f"withdrawn. Batch #{new} ($76.79, paid by bob) is waiting again."
     )
-    assert (await audit_actions(bot))[-1] == "shuttle.reopen"
+    assert not [text for text in bot.telegram.sent_texts(GROUP_ID) if text.startswith("🧾")]
 
 
 async def test_undo_is_refused_while_another_batch_waits(bot: BotHarness) -> None:

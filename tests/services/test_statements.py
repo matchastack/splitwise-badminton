@@ -5,7 +5,7 @@ from sqlalchemy import select, update
 from badminton.db.models import Attendance, Member, OpeningBalance
 from badminton.domain.timeutil import at_sgt
 from tests.conftest import BotHarness
-from tests.services.test_invoice import DEC_1, NOV_1, invoice_for, seed
+from tests.services.test_invoice import DEC_1, NOV_1, invoice_at, seed
 
 
 async def enable_dms(bot: BotHarness, *telegram_ids: int) -> None:
@@ -28,12 +28,12 @@ async def test_statements_explain_each_members_amount(bot: BotHarness) -> None:
     await seed(bot)
     await enable_dms(bot, 111, 222)
 
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
 
     statements = dms(bot)
     assert set(statements) == {111, 222}  # carol is a guest without Telegram
     assert statements[222] == (
-        "🧾 <b>Your October 2026 statement</b>\n"
+        "🧾 <b>Your statement · Sun 1 Nov</b>\n"
         "\n"
         "Opening balance: +$0.00\n"
         "🏸 Sun 4 Oct (2h): court −$5.00\n"
@@ -57,7 +57,7 @@ async def test_members_without_dms_or_activity_get_nothing(bot: BotHarness) -> N
         db.add(Member(display_name="frank", telegram_user_id=666, dm_enabled=True))
         await db.commit()
 
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
 
     assert dms(bot) == {}
 
@@ -77,7 +77,7 @@ async def test_statement_shows_the_balance_carried_over_from_the_spreadsheet(
         )
         await db.commit()
 
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
 
     assert dms(bot)[222].splitlines()[2:7] == [
         "Opening balance: +$0.00",
@@ -93,7 +93,7 @@ async def test_blocked_member_is_skipped_and_dms_turned_off(bot: BotHarness) -> 
     await enable_dms(bot, 111, 222)
     bot.telegram.fail("sendMessage", 403, "Forbidden: bot was blocked by the user", chat_id=222)
 
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
 
     assert set(dms(bot)) == {111}
     async with bot.sessionmaker() as db:
@@ -101,11 +101,13 @@ async def test_blocked_member_is_skipped_and_dms_turned_off(bot: BotHarness) -> 
         assert bob.dm_enabled is False
 
 
-async def test_corrections_to_an_invoiced_month_show_as_adjustments(bot: BotHarness) -> None:
+async def test_corrections_to_what_an_invoice_covered_show_as_adjustments(
+    bot: BotHarness,
+) -> None:
     ids = await seed(bot)
     await enable_dms(bot, 222)
-    await invoice_for(bot, "2026-10", NOV_1)
-    # After October was invoiced, the admin removes carol from the 4 Oct session.
+    await invoice_at(bot, NOV_1)
+    # After it was invoiced, the admin removes carol from the 4 Oct session.
     async with bot.sessionmaker() as db:
         await db.execute(
             Attendance.__table__.delete().where(
@@ -116,8 +118,13 @@ async def test_corrections_to_an_invoiced_month_show_as_adjustments(bot: BotHarn
         await db.commit()
     bot.telegram.clear()
 
-    await invoice_for(bot, "2026-11", DEC_1)
+    await invoice_at(bot, DEC_1)
 
     lines = dms(bot)[222].splitlines()
-    assert lines[2:4] == ["Opening balance: −$12.50", "Corrections to earlier months: −$2.50"]
+    assert lines[:4] == [
+        "🧾 <b>Your statement · Tue 1 Dec</b>",
+        "",
+        "Opening balance on Sun 1 Nov: −$12.50",
+        "Corrections to earlier invoices: −$2.50",
+    ]
     assert "<b>Closing balance</b>: you owe $15.00." in lines

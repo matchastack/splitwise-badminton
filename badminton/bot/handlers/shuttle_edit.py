@@ -67,6 +67,11 @@ WAITING = "waiting"
 IN_USE = "in use"
 FINISHED = "finished"
 
+# Undoing /shuttle_finished leaves the invoice that finish posted (FR-SH-7, FR-INV-7).
+SPLIT_STILL_INVOICED = (
+    "The invoice already posted still includes that split: the next invoice corrects it."
+)
+
 
 def _button(text: str, draft: Draft, action: str, value: str = "") -> InlineKeyboardButton:
     return InlineKeyboardButton(text, callback_data=encode(CALLBACK_KIND, draft.id, action, value))
@@ -307,7 +312,7 @@ async def _change(
             names,
             utc_now(),
             heading=f"Recalculated batch #{batch.id}",
-            footer="Any difference shows as an adjustment on the next monthly statement.",
+            footer="Any difference shows as an adjustment on the next statement.",
         )
     await _show(context, db, draft)
     await announce(context.bot, settings_of(context), "\n".join(lines))
@@ -352,11 +357,12 @@ async def _reopen(
     batch = await db.get(ShuttleBatch, draft.data["batch_id"])
     started = batch.starts_at
     try:
-        previous = await reopen(db, batch)
+        reopened = await reopen(db, batch)
     except ReopenRefused as refusal:
         update_data(draft, screen="menu", previous_id=None)
         await _show(context, db, draft)
         return str(refusal)
+    previous = reopened.previous
     admin = await upsert_from_telegram(db, update.effective_user)
     audit.record(
         db,
@@ -376,6 +382,8 @@ async def _reopen(
             f"↩️ Admin undid finishing batch #{previous.id}: it's in use again, and its split "
             f"is withdrawn. Batch {describe(batch, names)} is waiting again."
         )
+        if reopened.was_invoiced:
+            text += f" {SPLIT_STILL_INVOICED}"
     else:
         text = (
             f"↩️ Admin put batch {describe(batch, names)} back to waiting. "

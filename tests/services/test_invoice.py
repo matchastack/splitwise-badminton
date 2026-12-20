@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -15,12 +15,12 @@ from badminton.db.models import (
     Transfer,
 )
 from badminton.domain.timeutil import at_sgt
-from badminton.services.monthly import run_invoice
+from badminton.services.invoicing import run_invoice
 from tests.conftest import TEST_SETTINGS, BotHarness
 from tests.fake_telegram import GROUP_ID
 
-NOV_1 = at_sgt(date(2026, 11, 1), 10)
-DEC_1 = at_sgt(date(2026, 12, 1), 10)
+NOV_1 = at_sgt(date(2026, 11, 1), 10)  # a Sunday
+DEC_1 = at_sgt(date(2026, 12, 1), 10)  # a Tuesday
 
 
 async def seed(bot: BotHarness) -> dict[str, int]:
@@ -53,21 +53,31 @@ async def seed(bot: BotHarness) -> dict[str, int]:
         return {"alice": alice.id, "bob": bob.id, "carol": carol.id}
 
 
-async def invoice_for(bot: BotHarness, period: str, now) -> Invoice | None:
+async def invoice_at(bot: BotHarness, now: datetime) -> Invoice | None:
+    """Run /invoice at ``now``."""
     async with bot.sessionmaker() as db:
-        return await run_invoice(bot.application.bot, db, TEST_SETTINGS, period=period, now=now)
+        return await run_invoice(bot.application.bot, db, TEST_SETTINGS, now=now)
+
+
+async def pay(bot: BotHarness, from_id: int, to_id: int, cents: int, at: datetime) -> None:
+    """A payment recorded at ``at``, as with /settle."""
+    async with bot.sessionmaker() as db:
+        db.add(
+            Transfer(from_member_id=from_id, to_member_id=to_id, amount_cents=cents, created_at=at)
+        )
+        await db.commit()
 
 
 async def test_invoice_lists_fewest_transfers_with_handles(bot: BotHarness) -> None:
     ids = await seed(bot)
 
-    invoice = await invoice_for(bot, "2026-10", NOV_1)
+    invoice = await invoice_at(bot, NOV_1)
 
     # alice: +3000 − 500 = +2500; bob and carol: −500 − 750 = −1250 each.
     card = bot.telegram.last("sendMessage").params
     assert card["chat_id"] == GROUP_ID
     assert card["text"] == (
-        "🧾 <b>October 2026</b>\n"
+        "🧾 <b>Invoice · Sun 1 Nov</b>\n"
         "🏸 2 sessions · court $30.00\n"
         "\n"
         "<b>Settle up</b>\n"
@@ -83,11 +93,11 @@ async def test_invoice_lists_fewest_transfers_with_handles(bot: BotHarness) -> N
         assert balances == {ids["alice"]: 2500, ids["bob"]: -1250, ids["carol"]: -1250}
 
 
-async def test_each_period_is_invoiced_once(bot: BotHarness) -> None:
+async def test_an_invoice_that_would_repeat_the_last_one_is_not_made(bot: BotHarness) -> None:
     await seed(bot)
 
-    assert await invoice_for(bot, "2026-10", NOV_1) is not None
-    assert await invoice_for(bot, "2026-10", NOV_1 + timedelta(hours=1)) is None
+    assert await invoice_at(bot, NOV_1) is not None
+    assert await invoice_at(bot, DEC_1) is None  # nothing happened in between
 
     async with bot.sessionmaker() as db:
         assert await db.scalar(select(func.count()).select_from(Invoice)) == 1
@@ -95,15 +105,31 @@ async def test_each_period_is_invoiced_once(bot: BotHarness) -> None:
     assert len(bot.telegram.calls_to("sendMessage")) == 1
 
 
+async def test_a_correction_alone_makes_a_new_invoice(bot: BotHarness) -> None:
+    """No new activity, but a session already invoiced was corrected: the balances
+    differ from what the last invoice reported, so a new one is due."""
+    ids = await seed(bot)
+    await invoice_at(bot, NOV_1)
+    async with bot.sessionmaker() as db:
+        await db.execute(
+            Attendance.__table__.delete().where(
+                Attendance.member_id == ids["carol"], Attendance.session_id == 1
+            )
+        )
+        await db.commit()
+
+    assert await invoice_at(bot, DEC_1) is not None
+
+
 async def test_everyone_square(bot: BotHarness) -> None:
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
 
     assert bot.telegram.last("sendMessage").params["text"].endswith("Everyone is square 🎉")
 
 
 async def test_unpaid_lines_are_carried_into_the_next_invoice(bot: BotHarness) -> None:
     ids = await seed(bot)
-    october = await invoice_for(bot, "2026-10", NOV_1)
+    october = await invoice_at(bot, NOV_1)
     async with bot.sessionmaker() as db:
         paid_line = await db.scalar(
             select(InvoiceLine).where(InvoiceLine.from_member_id == ids["bob"])
@@ -114,11 +140,12 @@ async def test_unpaid_lines_are_carried_into_the_next_invoice(bot: BotHarness) -
                 to_member_id=ids["alice"],
                 amount_cents=1250,
                 invoice_line_id=paid_line.id,
+                created_at=NOV_1 + timedelta(days=1),
             )
         )
         await db.commit()
 
-    november = await invoice_for(bot, "2026-11", DEC_1)
+    november = await invoice_at(bot, DEC_1)
 
     async with bot.sessionmaker() as db:
         october_lines = {
@@ -140,22 +167,25 @@ async def test_unpaid_lines_are_carried_into_the_next_invoice(bot: BotHarness) -
     assert old_card["message_id"] == october.card_message_id
     assert old_card["text"].endswith(
         '✅ <s><a href="tg://user?id=222">bob</a> → @alice_handle $12.50</s>\n'
-        "↪️ carol → @alice_handle $12.50 (carried into November 2026)"
+        "↪️ carol → @alice_handle $12.50 (carried into the Tue 1 Dec invoice)"
     )
     november_card = bot.telegram.last("sendMessage").params["text"]
-    assert november_card.startswith("🧾 <b>November 2026</b>\n🏸 0 sessions · court $0.00")
+    assert november_card.startswith(
+        "🧾 <b>Invoice · Tue 1 Dec</b>\n🏸 0 sessions since Sun 1 Nov · court $0.00"
+    )
 
 
 async def test_an_invoice_whose_card_fails_is_retried(bot: BotHarness) -> None:
     ids = await seed(bot)
-    october = await invoice_for(bot, "2026-10", NOV_1)
+    october = await invoice_at(bot, NOV_1)
+    await pay(bot, ids["carol"], ids["alice"], 500, NOV_1 + timedelta(days=1))
     bot.telegram.fail("sendMessage", 502, "Bad Gateway", chat_id=GROUP_ID)
 
     with pytest.raises(NetworkError):
-        await invoice_for(bot, "2026-11", DEC_1)
+        await invoice_at(bot, DEC_1)
 
     async with bot.sessionmaker() as db:
-        assert list(await db.scalars(select(Invoice.period))) == ["2026-10"]
+        assert list(await db.scalars(select(Invoice.id))) == [october.id]
         assert await db.scalar(select(func.count()).select_from(InvoiceBalance)) == 3
         carried = await db.scalars(
             select(InvoiceLine.carried_at).where(InvoiceLine.invoice_id == october.id)
@@ -163,7 +193,7 @@ async def test_an_invoice_whose_card_fails_is_retried(bot: BotHarness) -> None:
         assert list(carried) == [None, None]
 
     retry = DEC_1 + timedelta(days=1)
-    november = await invoice_for(bot, "2026-11", retry)
+    november = await invoice_at(bot, retry)
 
     assert november is not None
     assert november.card_message_id == bot.telegram.last("sendMessage").message["message_id"]

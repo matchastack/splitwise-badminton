@@ -1,12 +1,14 @@
+from datetime import timedelta
+
 from sqlalchemy import select
 
 from badminton.bot.handlers.invoice import REPLACED
-from badminton.db.models import AuditLog, Transfer
+from badminton.db.models import AuditLog, Member, Transfer
 from badminton.domain.timeutil import utc_now
 from badminton.services.repo import get_balances
 from tests.conftest import BotHarness
 from tests.fake_telegram import ADMIN_ID, callback_update, text_update, user
-from tests.services.test_invoice import DEC_1, NOV_1, invoice_for, seed
+from tests.services.test_invoice import DEC_1, NOV_1, invoice_at, pay, seed
 
 ALICE = user(ADMIN_ID, "alice", "alice_handle")
 BOB = user(222, "bob")
@@ -40,7 +42,7 @@ class InvoiceCard:
 
 async def october_card(bot: BotHarness) -> InvoiceCard:
     await seed(bot)
-    await invoice_for(bot, "2026-10", NOV_1)
+    await invoice_at(bot, NOV_1)
     return InvoiceCard(bot, bot.telegram.last("sendMessage").message)
 
 
@@ -94,8 +96,11 @@ async def test_payee_and_admin_can_mark_but_others_cannot(bot: BotHarness) -> No
 async def test_replaced_invoice_has_no_buttons(bot: BotHarness) -> None:
     card = await october_card(bot)
     stale = card.buttons()["✅ carol → alice $12.50 paid"]
+    async with bot.sessionmaker() as db:
+        ids = {member.display_name: member.id for member in await db.scalars(select(Member))}
+    await pay(bot, ids["carol"], ids["alice"], 500, NOV_1 + timedelta(days=1))
 
-    await invoice_for(bot, "2026-11", DEC_1)
+    await invoice_at(bot, DEC_1)
 
     assert card.buttons() == {}
     await bot.send(callback_update(stale, sender=ALICE, on_message=card.message))

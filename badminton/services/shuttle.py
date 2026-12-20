@@ -21,6 +21,7 @@ from badminton.db.models import Member, Session, ShuttleBatch
 from badminton.domain.ledger import EntryKind, Ledger
 from badminton.domain.money import fmt_sgd
 from badminton.domain.timeutil import fmt_hours
+from badminton.services.invoice import lock_invoices
 from badminton.services.repo import load_ledger
 
 
@@ -177,11 +178,26 @@ async def check_can_reopen(db: AsyncSession, batch: ShuttleBatch) -> None:
         raise ReopenRefused(waiting_refusal(waiting))
 
 
-async def reopen(db: AsyncSession, batch: ShuttleBatch) -> ShuttleBatch | None:
+@dataclass(frozen=True)
+class Reopened:
+    """What undoing /shuttle_finished changed."""
+
+    previous: ShuttleBatch | None  # the batch in use again, if there was one
+    was_invoiced: bool  # an invoice already includes its split, now withdrawn
+
+
+async def reopen(db: AsyncSession, batch: ShuttleBatch) -> Reopened:
     """Undo finishing the previous batch: ``batch``, the one in use, goes back to waiting
-    and the batch before it is in use again. Returns that batch, if there is one."""
+    and the batch before it is in use again. Its split is withdrawn, so it awaits an
+    invoice again once it's finished again.
+
+    It takes ``lock_invoices`` until the caller commits: a run that is invoicing the
+    previous batch finishes first, and none claims it meanwhile."""
+    await lock_invoices(db)
     await check_can_reopen(db, batch)
     previous = await previous_batch(db, batch)
+    if previous is not None:
+        await db.refresh(previous)  # as committed by any run before the lock was ours
     try:
         async with _making_one_wait(db):
             batch.starts_at = None
@@ -189,7 +205,13 @@ async def reopen(db: AsyncSession, batch: ShuttleBatch) -> ShuttleBatch | None:
     except AlreadyWaiting as refusal:  # a purchase was recorded since the check
         await db.refresh(batch)  # the savepoint's rollback expired it
         raise ReopenRefused(str(refusal)) from None
-    return previous
+    if previous is None:
+        return Reopened(None, was_invoiced=False)
+    was_invoiced = previous.invoiced_at is not None
+    await db.execute(
+        update(ShuttleBatch).where(ShuttleBatch.id == previous.id).values(invoiced_at=None)
+    )
+    return Reopened(previous, was_invoiced)
 
 
 async def split_as_of(db: AsyncSession, starts_at: datetime, now: datetime) -> datetime:
@@ -248,7 +270,7 @@ async def split_lines(
     now: datetime,
     *,
     heading: str,
-    footer: str = "These amounts go on the next monthly invoice.",
+    footer: str,
 ) -> list[str]:
     """How a finished batch is split (FR-SH-3), under ``heading``, with ``footer`` when
     someone is charged. A session still in progress that the batch covers counts as played."""

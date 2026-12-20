@@ -15,20 +15,6 @@ MAX_SESSION_MINUTES = 6 * 60
 _HOURS_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)?$", re.IGNORECASE)
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-_MONTH_NAMES = (
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-)
 
 
 def utc_now() -> datetime:
@@ -51,53 +37,17 @@ def at_sgt(day: date, hour: int, minute: int = 0) -> datetime:
     return datetime.combine(day, time(hour, minute), tzinfo=SGT)
 
 
-# Months ---------------------------------------------------------------------
-
-
-def period_of(moment: datetime) -> str:
-    """The SGT month containing ``moment``, as ``YYYY-MM``."""
-    local = to_sgt(moment)
-    return f"{local.year:04d}-{local.month:02d}"
-
-
-def previous_period(moment: datetime) -> str:
-    """The SGT month before the one containing ``moment``: what an invoice on the 1st covers."""
-    first = to_sgt(moment).date().replace(day=1)
-    return period_of(at_sgt(first - timedelta(days=1), 12))
-
-
 # Scheduled posts ------------------------------------------------------------
 
-# The tick's posts (attendance reminders, the monthly invoice) wait until this hour each day,
-# so a scheduler that runs more often than daily doesn't send them just after midnight.
-# The Vercel cron in vercel.json (0 2 * * * UTC) runs in the same hour.
+# The tick's posts that are due by date (attendance cards and reminders) wait until this
+# hour each day, so a scheduler that runs more often than daily doesn't send them just
+# after midnight. The Vercel cron in vercel.json (0 2 * * * UTC) runs in the same hour.
 DAILY_POST_HOUR = 10
 
 
 def is_daily_post_time(moment: datetime) -> bool:
     """Whether the tick may post at ``moment``: from 10:00 SGT each day."""
     return to_sgt(moment).hour >= DAILY_POST_HOUR
-
-
-def month_bounds(period: str) -> tuple[datetime, datetime]:
-    """Start (inclusive) and end (exclusive) of an SGT month, e.g. ``"2026-10"``."""
-    year, month = _parse_period(period)
-    start = at_sgt(date(year, month, 1), 0)
-    following = date(year + month // 12, month % 12 + 1, 1)
-    return start, at_sgt(following, 0)
-
-
-def fmt_period(period: str) -> str:
-    """``"2026-10"`` -> ``"October 2026"``."""
-    year, month = _parse_period(period)
-    return f"{_MONTH_NAMES[month - 1]} {year}"
-
-
-def _parse_period(period: str) -> tuple[int, int]:
-    match = re.fullmatch(r"(\d{4})-(\d{2})", period)
-    if match is None or not 1 <= int(match.group(2)) <= 12:
-        raise ValueError(f"expected YYYY-MM, got {period!r}")
-    return int(match.group(1)), int(match.group(2))
 
 
 # Attendance reminder timing (FR-ATT-4) --------------------------------------
