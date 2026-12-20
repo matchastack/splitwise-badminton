@@ -6,6 +6,7 @@ from alembic import command
 from tests.conftest import alembic_config
 
 SEP_1 = datetime(2026, 9, 1, tzinfo=UTC)
+OCT_1 = datetime(2026, 10, 1, tzinfo=UTC)
 OCT_15 = datetime(2026, 10, 15, tzinfo=UTC)
 
 
@@ -67,4 +68,49 @@ def test_batches_keep_their_dates_through_0004(migrated_database_url: str) -> No
         command.upgrade(config, "head")
         with engine.begin() as connection:
             connection.execute(sa.text("TRUNCATE members RESTART IDENTITY CASCADE"))
+        engine.dispose()
+
+
+def test_batches_finished_before_0007_post_no_invoice(migrated_database_url: str) -> None:
+    """Upgrading marks the batches already finished as invoiced: the monthly invoices
+    covered them, so deploying posts nothing. Monthly invoices keep their period, and
+    downgrading names each newer invoice by the month it was made in."""
+    config = alembic_config(migrated_database_url)
+    engine = sa.create_engine(migrated_database_url, poolclass=sa.pool.NullPool)
+
+    def rows(sql: str) -> list[tuple[object, ...]]:
+        with engine.begin() as connection:
+            return [tuple(row) for row in connection.execute(sa.text(sql))]
+
+    def run(sql: str, **params: object) -> None:
+        with engine.begin() as connection:
+            connection.execute(sa.text(sql), params)
+
+    try:
+        command.downgrade(config, "0006")
+        run("TRUNCATE members, invoices RESTART IDENTITY CASCADE")
+        run("INSERT INTO members (display_name) VALUES ('alice')")
+        # In use from 1 Sep until the next took over on 15 Oct; a third purchase waits.
+        for start in (SEP_1, OCT_15):
+            run(
+                "INSERT INTO shuttle_batches (payer_member_id, amount_cents, starts_at, "
+                "opened_at) VALUES (1, 8000, :start, :start)",
+                start=start,
+            )
+        run("INSERT INTO shuttle_batches (payer_member_id, amount_cents) VALUES (1, 50)")
+        run("INSERT INTO invoices (period, created_at) VALUES ('2026-09', :at)", at=OCT_1)
+
+        command.upgrade(config, "head")
+        assert rows("SELECT id, invoiced_at IS NOT NULL FROM shuttle_batches ORDER BY id") == [
+            (1, True),
+            (2, False),
+            (3, False),
+        ]
+
+        run("INSERT INTO invoices (created_at) VALUES (:at)", at=OCT_15)
+        command.downgrade(config, "0006")
+        assert rows("SELECT period FROM invoices ORDER BY id") == [("2026-09",), ("2026-10",)]
+    finally:
+        command.upgrade(config, "head")
+        run("TRUNCATE members, invoices RESTART IDENTITY CASCADE")
         engine.dispose()

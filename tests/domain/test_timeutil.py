@@ -7,15 +7,11 @@ from badminton.domain.timeutil import (
     at_sgt,
     fmt_date,
     fmt_hours,
-    fmt_period,
     fmt_session,
     fmt_time,
     is_daily_post_time,
     is_reminder_due,
-    month_bounds,
     parse_hours,
-    period_of,
-    previous_period,
     reminder_date,
     sgt_date,
     to_sgt,
@@ -32,40 +28,6 @@ def test_sgt_conversion() -> None:
     assert SESSION_START.astimezone(UTC) == datetime(2026, 10, 4, 3, 0, tzinfo=UTC)
     with pytest.raises(ValueError):
         to_sgt(datetime(2026, 10, 4, 11, 0))
-
-
-@pytest.mark.parametrize(
-    ("moment", "period", "previous"),
-    [
-        (datetime(2026, 10, 31, 15, 59, tzinfo=UTC), "2026-10", "2026-09"),
-        (datetime(2026, 10, 31, 16, 0, tzinfo=UTC), "2026-11", "2026-10"),
-        (at_sgt(date(2027, 1, 1), 10), "2027-01", "2026-12"),
-    ],
-)
-def test_periods_follow_sgt_months(moment: datetime, period: str, previous: str) -> None:
-    assert period_of(moment) == period
-    assert previous_period(moment) == previous
-
-
-@pytest.mark.parametrize(
-    ("period", "start", "end"),
-    [
-        ("2026-10", at_sgt(date(2026, 10, 1), 0), at_sgt(date(2026, 11, 1), 0)),
-        ("2026-12", at_sgt(date(2026, 12, 1), 0), at_sgt(date(2027, 1, 1), 0)),
-    ],
-)
-def test_month_bounds(period: str, start: datetime, end: datetime) -> None:
-    assert month_bounds(period) == (start, end)
-
-
-@pytest.mark.parametrize("period", ["2026-13", "2026-1", "Oct 2026"])
-def test_month_bounds_rejects_bad_period(period: str) -> None:
-    with pytest.raises(ValueError):
-        month_bounds(period)
-
-
-def test_fmt_period() -> None:
-    assert fmt_period("2026-10") == "October 2026"
 
 
 def test_reminder_is_due_from_the_sgt_date_two_days_before() -> None:

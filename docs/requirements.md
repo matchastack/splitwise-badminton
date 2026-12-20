@@ -4,7 +4,7 @@
 |---|---|
 | Status | Draft v1 |
 | Owner | Admin (group organiser) |
-| Last updated | 2026-10-24 |
+| Last updated | 2026-12-20 |
 | Task breakdown | [`tasks.md`](../tasks.md) |
 
 ## 1. Introduction
@@ -35,7 +35,7 @@ In scope: one Telegram group, where the bot does the following.
 3. Locks attendance when a session ends.
 4. Tracks shuttlecock batches.
 5. Keeps running balances.
-6. Posts a monthly settle-up.
+6. Posts a settle-up each time a shuttle batch is finished.
 7. Lets the admin correct any record, transparently.
 8. Carries each player's balance over from the spreadsheet.
 
@@ -54,6 +54,7 @@ Out of scope for v1 is listed in [§8](#8-out-of-scope-v1).
 | **Waiting / open / closed batch** | A new purchase *waits* until the admin finishes the batch in use; at most one batch waits. The batch in use is *open*. It *closes* when the admin finishes it, and the waiting batch becomes the open one. |
 | **Balance** | Credits − debits for a member over all time. Positive = the group owes them; negative = they owe the group. |
 | **Settle-up** | A list of transfers that brings every balance back to (about) zero. |
+| **Invoice** | A settle-up posted in the group, with a private statement for each member. It covers what happened since the previous invoice, and is posted when a shuttle batch is finished, or when the admin asks for one. |
 | **SGT** | Singapore Time, UTC+8. Every user-facing date and time is in SGT. |
 
 ## 2. Users and stakeholders
@@ -210,10 +211,12 @@ Each requirement has an ID that the user stories (§7) and tasks (`tasks.md`) re
   - The card shows the price and payer with **[✅ Record] [✖ Cancel]**. Only the sender can operate it.
   - The purchase becomes the *waiting* batch, for when the batch in use runs out. Nothing closes and nothing is billed. It is announced in the group, and the card becomes a one-line confirmation.
 - **FR-SH-2:** `/shuttle_finished` (admin) finishes the open batch: it closes, and the waiting batch becomes the open one. The admin picks the waiting batch's start point: **[Next session]** (default) or **[Last session]**, the latter for shuttles already used in the most recent session.
+  - Finishing a batch posts an invoice (FR-INV-1).
   - With no waiting batch, `/shuttle_finished` is refused: the next purchase must be recorded first.
   - With no open batch yet (the very first purchase), it puts the waiting batch in use.
 - **FR-SH-3:** The group announcement when a batch is finished must include:
   - the batch that just closed: total hours, price per hour, and each player's hours and amount;
+  - where those amounts go: the invoice posted next, or, while a session the batch covers is in progress, the invoice posted once it ends (FR-INV-1);
   - the batch now in use: price, payer and start point.
 - **FR-SH-4:** A session belongs to the batch with the latest start point at or before the session's start.
   - Sessions before the first batch have no shuttle cost.
@@ -227,7 +230,7 @@ Each requirement has an ID that the user stories (§7) and tasks (`tasks.md`) re
 - **FR-SH-7:** `/shuttle_edit` (admin) lists the waiting batch, the open batch and the most recent closed ones. For a chosen batch the admin can:
   - change its price or payer; for a closed batch, the announcement shows the recalculated split;
   - remove it, while it is waiting;
-  - undo `/shuttle_finished`, on the open batch: it goes back to waiting and the batch before it is open again, so that batch's split is withdrawn. This is refused while another batch is waiting (FR-SH-5).
+  - undo `/shuttle_finished`, on the open batch: it goes back to waiting and the batch before it is open again, so that batch's split is withdrawn. This is refused while another batch is waiting (FR-SH-5). An invoice that already includes the split stays, and the announcement says the next invoice corrects it (FR-INV-7). Finishing the batch again posts a new invoice.
   - Every change is announced and audited (FR-ADM-3, FR-ADM-5).
 
 ### 4.5 Cost rules and balances (LED)
@@ -262,21 +265,23 @@ Worked examples:
 
 ### 4.6 Invoicing and settlement (INV)
 - **FR-INV-1:**
-  - On the 1st of each month (SGT), on the first scheduled run from 10:00, the bot must generate an invoice for the previous month, once only.
-  - The admin can also generate one with `/invoice`.
+  - When the admin finishes a shuttle batch (FR-SH-2), the bot must generate an invoice, once only. It covers everything since the previous invoice, the finished batch's split included.
+  - If a session the finished batch covers is still in progress, the invoice waits until it ends, so that the split is final. The first scheduled run after it ends posts it (FR-OPS-2), as it does an invoice whose card Telegram failed to post.
+  - The admin can also generate one at any time with `/invoice`. It includes any batch finished since the previous invoice, which then posts no invoice of its own. If nothing has changed since the previous invoice (no new activity, and no correction to what it covered), `/invoice` posts nothing.
 - **FR-INV-2:**
   - The settle-up is computed from all-time balances by **fewest transfers**: greedily match the biggest debtor with the biggest creditor.
   - Amounts under $1.00 are skipped and carry forward.
   - Example: balances alice +$45, frank +$10, bob −$30, carol −$20, dave −$5 give 4 transfers: bob → alice $30, carol → alice $15, carol → frank $5, dave → frank $5.
 - **FR-INV-3:** The group card must show:
-  - the month's totals: sessions, court spend, and shuttle batches closed;
+  - its name: the day it was made, e.g. "Invoice · Sun 20 Dec";
+  - the totals since the previous invoice, whose day it names: sessions, court spend, and shuttle batches closed;
   - one line per transfer, `@payer → @payee $X.XX`, each with a **[✅ Paid]** button.
 - **FR-INV-4:**
   - **[✅ Paid]** can be tapped by that line's payer, its payee, or the admin. Anyone else gets an alert.
   - A tap records a transfer and marks the line paid. Tapping again undoes it.
 - **FR-INV-5:**
-  - Members with DM enabled must receive a personal statement covering:
-    - opening balance;
+  - Members with DM enabled must receive a personal statement, named like the invoice, covering:
+    - opening balance, as the previous invoice reported it on its day;
     - each session played: date, hours, court share;
     - each closed batch they were charged for: hours and amount;
     - payments sent and received;
@@ -286,14 +291,14 @@ Worked examples:
     - who to pay and how much, or "nothing to pay".
   - Members with nothing to pay or receive, and no activity, get no DM.
 - **FR-INV-6:**
-  - When a new invoice is generated, the previous invoice's unpaid lines must be disabled and marked "carried into <month>".
+  - When a new invoice is generated, the previous invoice's unpaid lines must be disabled and marked "carried into the <day> invoice".
   - Paid lines stay as they are.
 - **FR-INV-7:**
   - The invoice stores each member's closing balance.
   - If later corrections change a figure already invoiced, the next statement shows the difference as an **Adjustments** line.
 - **FR-INV-8:**
-  - `/invoice_preview` (admin) shows privately what `/invoice` would do at that moment, for the same month: the group card it would post, how many of the previous invoice's unpaid lines it would carry over, and who would get a statement.
-  - Nothing is saved, posted, carried over or sent. If that month already has an invoice, it says `/invoice` would post nothing.
+  - `/invoice_preview` (admin) shows privately what `/invoice` would do at that moment: the group card it would post, how many of the previous invoice's unpaid lines it would carry over, and who would get a statement.
+  - Nothing is saved, posted, carried over or sent. If nothing has changed since the previous invoice, it says `/invoice` would post nothing.
 
 ### 4.7 Admin corrections and transparency (ADM)
 - **FR-ADM-1:** Only Telegram user IDs in `ADMIN_TELEGRAM_IDS` can use admin commands. Anyone else is refused and nothing changes.
@@ -331,9 +336,9 @@ Worked examples:
   1. post attendance cards that didn't go up on confirming (FR-ATT-1);
   2. send due attendance reminders (FR-ATT-4);
   3. finalise ended sessions;
-  4. generate the monthly invoice (on the 1st);
+  4. post the invoice for a finished shuttle batch whose sessions have all ended (FR-INV-1);
   5. clean up expired wizards.
-  - Steps 1, 2 and 4 post nothing before 10:00 SGT, so an external cron that runs more often than daily doesn't send cards, reminders or invoices just after midnight. The Vercel cron runs in that hour (02:00 UTC).
+  - Steps 1 and 2 post nothing before 10:00 SGT, so an external cron that runs more often than daily doesn't send cards or reminders just after midnight. The Vercel cron runs in that hour (02:00 UTC). Step 4 follows the admin's `/shuttle_finished`, so it doesn't wait.
 - **FR-OPS-3:** A setup script must:
   - register the webhook, with its secret and the allowed update types;
   - publish the command menus to Telegram: member commands in private chats, and admin commands in the admin's private chat;
@@ -398,12 +403,12 @@ Worked examples:
 | `/name <name>` | member | DM | Set display name |
 | `/chatid` | anyone | any | Show chat ID (setup) |
 | `/edit` | admin | DM | Correct a session's attendance, bookings, or cancel it |
-| `/shuttle_finished` | admin | DM | Finish the open shuttle batch; the waiting one takes over |
+| `/shuttle_finished` | admin | DM | Finish the open shuttle batch; the waiting one takes over, and the invoice is posted |
 | `/shuttle_edit` | admin | DM | Correct a shuttle batch's price or payer, remove a waiting one, or undo a finish |
 | `/settle` | admin | DM | Record a manual transfer |
 | `/addmember <name>` | admin | DM | Add a guest member |
 | `/members` | admin | DM | List, rename or deactivate members; link a guest to a Telegram account |
-| `/invoice` | admin | DM | Generate the invoice now |
+| `/invoice` | admin | DM | Generate an invoice now, without finishing a batch |
 | `/invoice_preview` | admin | DM | See what `/invoice` would post, without posting or saving anything |
 
 A member is someone in the group (FR-MEM-9). A member or admin command sent in the group gets a short reply saying to send it to the bot privately, with a button that opens that chat; the results (booking records, announcements, cards) are posted in the group.
@@ -424,10 +429,10 @@ A member is someone in the group (FR-MEM-9). A member or admin command sent in t
 | Session | starts_at, ends_at, status (scheduled / cancelled), card message ref, card_sent_at, reminder_sent_at, locked_at |
 | Booking | session, payer, starts_at, minutes, amount_cents, photo_file_id, venue, courts, record message ref, submitted_by |
 | Attendance | session, member, status (in / out) |
-| ShuttleBatch | payer, amount_cents, starts_at and opened_at (both empty while waiting; at most one waits) |
+| ShuttleBatch | payer, amount_cents, starts_at and opened_at (both empty while waiting; at most one waits), invoiced_at (once finished and claimed by an invoice) |
 | Transfer | from, to, amount_cents, invoice line (optional), recorded_by |
 | OpeningBalance | member (one each), amount_cents (signed), created_at |
-| Invoice / InvoiceLine / InvoiceBalance | period (unique), lines, per-member closing balance |
+| Invoice / InvoiceLine / InvoiceBalance | created_at (its name), lines, per-member closing balance; period (unique) on the monthly invoices from before |
 | Draft | kind, chat, user, message refs, JSON state, expires_at |
 | AuditLog | actor, action, payload (before/after), created_at |
 
@@ -450,7 +455,7 @@ Acceptance criteria are brief; the referenced FRs hold the detail.
 - **US-2.1:** As a member, I want to be registered automatically when I first use the bot, so that there's no sign-up step. *(FR-MEM-1)*
   - My first tap on a card creates my member record with my Telegram name.
 - **US-2.2:** As a member, I want to receive my statement privately, so that I can see my own breakdown. *(FR-MEM-2, FR-MEM-3)*
-  - After `/start` in DM, I receive monthly statements.
+  - After `/start` in DM, I receive a statement with each invoice.
   - If I block the bot, delivery to me stops without errors.
 - **US-2.3:** As a member, I want to choose the name the bot shows for me. *(FR-MEM-4)*
 - **US-2.4:** As the admin, I want to add and manage members who aren't on Telegram, so that guests can be charged. *(FR-MEM-5, FR-MEM-8)*
@@ -496,14 +501,14 @@ Acceptance criteria are brief; the referenced FRs hold the detail.
 - **US-6.3:** As the admin, I want exact cent-level splits whose balances always net to zero, so that the books always reconcile. *(FR-LED-1, FR-LED-6, NFR-2)*
 - **US-6.4:** As the admin, I want corrections to recalculate every affected figure automatically. *(FR-LED-5, FR-LED-7)*
 
-### E7 — Monthly invoicing and settlement
-- **US-7.1:** As a member, on the 1st of each month I want a settle-up in the group listing who pays whom, with the fewest transfers. *(FR-INV-1 to FR-INV-3, FR-MEM-6)*
+### E7 — Invoicing and settlement
+- **US-7.1:** As a member, each time a shuttle batch is finished I want a settle-up in the group listing who pays whom, with the fewest transfers. *(FR-INV-1 to FR-INV-3, FR-MEM-6)*
 - **US-7.2:** As a member, I want to mark a transfer as paid, so that balances clear. *(FR-INV-4)*
   - The payer, payee or admin can toggle it.
   - Anyone else is refused.
 - **US-7.3:** As a member, I want a private statement explaining my amount. *(FR-INV-5)*
 - **US-7.4:** As the admin, I want to generate an invoice on demand, and have old unpaid lines carried into the new one. *(FR-INV-1, FR-INV-6)*
-- **US-7.5:** As a member, I want corrections to past months shown as adjustments, so that the numbers still add up. *(FR-INV-7)*
+- **US-7.5:** As a member, I want corrections to what an earlier invoice covered shown as adjustments, so that the numbers still add up. *(FR-INV-7)*
 - **US-7.6:** As the admin, I want to see what `/invoice` would post before it posts, so that I can fix mistakes first. *(FR-INV-8)*
 
 ### E8 — Admin corrections and transparency

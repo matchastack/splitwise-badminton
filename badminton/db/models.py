@@ -137,6 +137,8 @@ class ShuttleBatch(Base):
 
     A purchase waits, with no start, until the admin finishes the batch in use; then it
     is opened. At most one batch waits (FR-SH-5): ``opened_at`` is unique, NULLs included.
+    Once finished, its split goes on the next invoice, which claims it with ``invoiced_at``
+    (FR-INV-1).
     """
 
     __tablename__ = "shuttle_batches"
@@ -151,6 +153,7 @@ class ShuttleBatch(Base):
     amount_cents: Mapped[int]
     starts_at: Mapped[datetime | None] = mapped_column(unique=True)  # first session it covers
     opened_at: Mapped[datetime | None]  # put in use, which closed the previous batch
+    invoiced_at: Mapped[datetime | None]  # finished, and its split claimed by an invoice
     created_at: Mapped[datetime] = _created_at()
 
     @property
@@ -188,10 +191,13 @@ class OpeningBalance(Base):
 
 
 class Invoice(Base):
+    """A settle-up, posted when a shuttle batch is finished or with /invoice (FR-INV-1)."""
+
     __tablename__ = "invoices"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    period: Mapped[str] = mapped_column(String(7), unique=True)  # YYYY-MM
+    # YYYY-MM, only on the monthly invoices from before invoices followed shuttle batches.
+    period: Mapped[str | None] = mapped_column(String(7), unique=True)
     summary: Mapped[str] = mapped_column(Text, default="", server_default="")  # card header
     card_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     card_message_id: Mapped[int | None]

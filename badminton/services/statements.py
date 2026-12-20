@@ -1,19 +1,26 @@
-"""Personal monthly statements by DM (FR-INV-5, FR-INV-7, FR-MEM-3)."""
+"""Personal statements by DM, one with each invoice (FR-INV-5, FR-INV-7, FR-MEM-3)."""
 
 from __future__ import annotations
 
 import html
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from telegram import Bot
 
-from badminton.db.models import Invoice, InvoiceBalance, Member
+from badminton.db.models import Invoice, Member
 from badminton.domain.ledger import Entry, EntryKind, Ledger
 from badminton.domain.money import fmt_sgd, fmt_signed
 from badminton.domain.statement import Statement, build_statement
-from badminton.domain.timeutil import fmt_date, fmt_hours, fmt_period, sgt_date
-from badminton.services.invoice import LineView, line_views, previous_invoice
+from badminton.domain.timeutil import fmt_date, fmt_hours, sgt_date
+from badminton.services.invoice import (
+    LineView,
+    invoice_date,
+    line_views,
+    previous_invoice,
+    reported_balances,
+)
 from badminton.services.members import mention_html
 from badminton.services.notify import dm
 from badminton.services.repo import load_ledger
@@ -28,21 +35,28 @@ def balance_phrase(cents: int) -> str:
 
 
 def render_statement(
-    period: str,
+    made_at: datetime,
+    since: datetime | None,
     statement: Statement,
     members: dict[int, Member],
     lines: list[LineView],
 ) -> str:
-    out = [f"🧾 <b>Your {fmt_period(period)} statement</b>", ""]
-    out.append(f"Opening balance: {fmt_signed(statement.reported_opening_cents)}")
+    """The statement for the invoice made at ``made_at``, covering what happened ``since``
+    the previous invoice (None for the first)."""
+    out = [f"🧾 <b>Your statement · {invoice_date(made_at)}</b>", ""]
+    opening = fmt_signed(statement.reported_opening_cents)
+    if since is None:
+        out.append(f"Opening balance: {opening}")
+    else:
+        out.append(f"Opening balance on {invoice_date(since)}: {opening}")
     if statement.adjustment_cents:
-        out.append(f"Corrections to earlier months: {fmt_signed(statement.adjustment_cents)}")
+        out.append(f"Corrections to earlier invoices: {fmt_signed(statement.adjustment_cents)}")
     out += [_entry_line(entry, members) for entry in statement.entries]
     out.append(f"<b>Closing balance</b>: {balance_phrase(statement.closing_cents)}.")
     out.append("")
     mine = [view for view in lines if statement.member_id in (view.payer.id, view.payee.id)]
     if not mine:
-        out.append("Nothing to pay this month. 🎉")
+        out.append("Nothing to pay this time. 🎉")
     for view in mine:
         amount = fmt_sgd(view.line.amount_cents)
         if view.payer.id == statement.member_id:
@@ -79,7 +93,7 @@ async def send_statements(bot: Bot, db: AsyncSession, invoice: Invoice) -> int:
     sent = 0
     for member, text in await statements(
         db,
-        invoice.period,
+        invoice.created_at,
         await load_ledger(db, invoice.created_at),
         await previous_invoice(db, before=invoice),
         await line_views(db, invoice),
@@ -91,20 +105,16 @@ async def send_statements(bot: Bot, db: AsyncSession, invoice: Invoice) -> int:
 
 async def statements(
     db: AsyncSession,
-    period: str,
+    made_at: datetime,
     ledger: Ledger,
     previous: Invoice | None,
     lines: list[LineView],
 ) -> list[tuple[Member, str]]:
     """The statement for each member who has /start-ed the bot and has something to
-    report, for the invoice for ``period`` with these settle-up ``lines``. ``previous``
-    is the invoice before it."""
-    previous_balances: dict[int, int] = {}
-    if previous is not None:
-        rows = await db.scalars(
-            select(InvoiceBalance).where(InvoiceBalance.invoice_id == previous.id)
-        )
-        previous_balances = {row.member_id: row.balance_cents for row in rows}
+    report, for the invoice made at ``made_at`` with these settle-up ``lines``.
+    ``previous`` is the invoice before it."""
+    previous_balances = await reported_balances(db, previous) if previous is not None else {}
+    since = previous.created_at if previous is not None else None
     members = {m.id: m for m in await db.scalars(select(Member).order_by(Member.id))}
 
     out = []
@@ -114,10 +124,10 @@ async def statements(
         statement = build_statement(
             member.id,
             ledger,
-            since=previous.created_at if previous else None,
+            since=since,
             previous_closing_cents=previous_balances.get(member.id, 0) if previous else None,
         )
         if not statement.has_activity and statement.closing_cents == 0:
             continue
-        out.append((member, render_statement(period, statement, members, lines)))
+        out.append((member, render_statement(made_at, since, statement, members, lines)))
     return out

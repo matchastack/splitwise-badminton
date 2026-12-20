@@ -179,7 +179,8 @@ async def check_can_reopen(db: AsyncSession, batch: ShuttleBatch) -> None:
 
 async def reopen(db: AsyncSession, batch: ShuttleBatch) -> ShuttleBatch | None:
     """Undo finishing the previous batch: ``batch``, the one in use, goes back to waiting
-    and the batch before it is in use again. Returns that batch, if there is one."""
+    and the batch before it is in use again. Returns that batch, if there is one. Its split
+    is withdrawn, so it awaits an invoice again once it's finished again."""
     await check_can_reopen(db, batch)
     previous = await previous_batch(db, batch)
     try:
@@ -189,6 +190,8 @@ async def reopen(db: AsyncSession, batch: ShuttleBatch) -> ShuttleBatch | None:
     except AlreadyWaiting as refusal:  # a purchase was recorded since the check
         await db.refresh(batch)  # the savepoint's rollback expired it
         raise ReopenRefused(str(refusal)) from None
+    if previous is not None:
+        previous.invoiced_at = None
     return previous
 
 
@@ -248,7 +251,7 @@ async def split_lines(
     now: datetime,
     *,
     heading: str,
-    footer: str = "These amounts go on the next monthly invoice.",
+    footer: str,
 ) -> list[str]:
     """How a finished batch is split (FR-SH-3), under ``heading``, with ``footer`` when
     someone is charged. A session still in progress that the batch covers counts as played."""

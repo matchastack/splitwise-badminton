@@ -1,16 +1,19 @@
-"""/shuttle_finished: the admin finishes the batch in use (FR-SH-2, FR-SH-3).
+"""/shuttle_finished: the admin finishes the batch in use (FR-SH-2, FR-SH-3, FR-INV-1).
 
 The waiting purchase takes over from the next session, or from the last one when
 its shuttles were already used there. The announcement shows how the finished batch
-was split by hours played.
+was split by hours played, and the invoice follows: at once, or once a session the
+finished batch covers is over, if one is in progress.
 """
 
 from __future__ import annotations
 
 import html
+import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 from badminton.bot.admin import admin_only
@@ -21,6 +24,7 @@ from badminton.db.models import Draft, Session, ShuttleBatch
 from badminton.domain.timeutil import fmt_date, sgt_date, utc_now
 from badminton.services import audit
 from badminton.services.drafts import create_draft, delete_draft, get_draft, update_data
+from badminton.services.invoicing import post_batch_invoice, sessions_over
 from badminton.services.members import upsert_from_telegram
 from badminton.services.notify import announce
 from badminton.services.shuttle import (
@@ -32,6 +36,8 @@ from badminton.services.shuttle import (
     start_options,
     waiting_batch,
 )
+
+logger = logging.getLogger(__name__)
 
 KIND = "shuttle_finish"
 CALLBACK_KIND = "sf"
@@ -46,6 +52,12 @@ NOTHING_WAITING = (
     "There's no new shuttle batch waiting to take over. "
     "Record the next purchase with /shuttle &lt;price&gt; first."
 )
+# Where the finished batch's split goes (FR-INV-1): the invoice posted straight after the
+# announcement, or one posted once the session in progress, which the batch covers, is over.
+ON_THE_INVOICE = "These amounts are on the invoice below."
+ON_A_LATER_INVOICE = "These amounts go on the invoice, posted once the session in progress ends."
+POSTING = "Posting the invoice in the group."
+POSTING_LATER = "I'll post the invoice once the session in progress ends."
 
 
 def _button(text: str, draft: Draft, action: str, value: str = "") -> InlineKeyboardButton:
@@ -193,19 +205,40 @@ async def _finish(
     await delete_draft(context.bot, db, draft)
     await db.commit()
 
+    settings = settings_of(context)
     names = await member_names(db)
     lines = []
     if previous is not None:
+        invoice_now = await sessions_over(db, now)
         heading = f"🏁 <b>Batch #{previous.id} is finished</b>"
-        lines += [*await split_lines(db, previous, names, now, heading=heading), ""]
-        done = f"✅ Batch #{previous.id} is finished; batch #{batch.id} is in use."
+        footer = ON_THE_INVOICE if invoice_now else ON_A_LATER_INVOICE
+        lines += [*await split_lines(db, previous, names, now, heading=heading, footer=footer), ""]
+        done = (
+            f"✅ Batch #{previous.id} is finished; batch #{batch.id} is in use. "
+            f"{POSTING if invoice_now else POSTING_LATER}"
+        )
     else:
         done = f"✅ Batch #{batch.id} is in use."
     lines.append(
         f"🏸 Batch {describe(batch, names)} is in use from {html.escape(data['start_label'])}."
     )
     await update.callback_query.edit_message_text(done)
-    await announce(context.bot, settings_of(context), "\n".join(lines))
+    await announce(context.bot, settings, "\n".join(lines))
+    if previous is not None:
+        await _post_invoice(context, db, previous)
+
+
+async def _post_invoice(
+    context: ContextTypes.DEFAULT_TYPE, db: AsyncSession, finished: ShuttleBatch
+) -> None:
+    """Post the invoice for the batch just finished, if the sessions it covers are over.
+    If Telegram fails, the finish stands and the tick posts the invoice later."""
+    try:
+        await post_batch_invoice(context.bot, db, settings_of(context), now=utc_now())
+    except TelegramError:
+        logger.exception(
+            "Could not post the invoice for batch %s; the next scheduled run will", finished.id
+        )
 
 
 def register(application: Application) -> None:

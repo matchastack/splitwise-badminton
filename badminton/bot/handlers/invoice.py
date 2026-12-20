@@ -10,14 +10,14 @@ from badminton.bot.admin import admin_only
 from badminton.bot.context import db_session, settings_of
 from badminton.bot.membership import private_only
 from badminton.db.models import Invoice, InvoiceLine, Member
-from badminton.domain.timeutil import fmt_period, utc_now
+from badminton.domain.timeutil import utc_now
 from badminton.services import audit
 from badminton.services.invoice import previous_invoice, refresh_invoice_card, toggle_paid
+from badminton.services.invoicing import nothing_new, preview_invoice, run_invoice
 from badminton.services.members import upsert_from_telegram
-from badminton.services.monthly import manual_period, preview_invoice, run_invoice
 
 REPLACED = "This invoice has been replaced by a newer one."
-ALREADY_INVOICED = "{period} already has an invoice. New activity goes on next month's invoice."
+POSTED = "🧾 Posted the invoice in the group."
 
 
 async def on_paid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -57,35 +57,22 @@ async def on_paid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 @private_only
 @admin_only
 async def invoice_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/invoice: post the settle-up now (FR-INV-1). Early in a month that's the previous
-    month's, if the monthly run hasn't posted it yet."""
-    now = utc_now()
+    """/invoice: post an invoice now, without waiting for a shuttle batch to be finished
+    (FR-INV-1). Nothing is posted if nothing has changed since the last invoice."""
     async with db_session(context) as db:
-        period = await manual_period(db, now)
-        invoice = await run_invoice(context.bot, db, settings_of(context), period=period, now=now)
-    message = update.effective_message
-    if invoice is None:
-        await message.reply_text(ALREADY_INVOICED.format(period=fmt_period(period)))
-    else:
-        await message.reply_text(f"🧾 Posted the {fmt_period(period)} invoice in the group.")
+        invoice = await run_invoice(context.bot, db, settings_of(context), now=utc_now())
+        reply = POSTED if invoice is not None else nothing_new(await previous_invoice(db))
+    await update.effective_message.reply_text(reply)
 
 
 @private_only
 @admin_only
 async def invoice_preview(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/invoice_preview: what /invoice would post now, with nothing saved or sent
-    (FR-INV-8). It picks the period the same way."""
-    now = utc_now()
+    (FR-INV-8)."""
     async with db_session(context) as db:
-        period = await manual_period(db, now)
-        preview = await preview_invoice(db, period=period, now=now)
-    message = update.effective_message
-    if preview is None:
-        await message.reply_text(
-            f"/invoice would post nothing: {ALREADY_INVOICED.format(period=fmt_period(period))}"
-        )
-    else:
-        await message.reply_text(preview)
+        preview = await preview_invoice(db, now=utc_now())
+    await update.effective_message.reply_text(preview)
 
 
 def register(application: Application) -> None:

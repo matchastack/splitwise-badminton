@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -7,15 +7,15 @@ from badminton.bot.admin import NOT_ADMIN
 from badminton.bot.handlers import invoice as invoice_handlers
 from badminton.db.models import Invoice, InvoiceBalance, InvoiceLine
 from badminton.domain.timeutil import at_sgt
-from badminton.services.monthly import PREVIEW_HEADER
+from badminton.services.invoicing import PREVIEW_HEADER
 from tests.conftest import BotHarness
 from tests.fake_telegram import ADMIN_ID, GROUP_ID, text_update, user
-from tests.services.test_invoice import DEC_1, NOV_1, invoice_for, seed
+from tests.services.test_invoice import DEC_1, NOV_1, invoice_at, pay, seed
 from tests.services.test_statements import enable_dms
 
 ALICE = user(ADMIN_ID, "alice", "alice_handle")
 BOB = user(222, "bob")
-MID_NOVEMBER = at_sgt(date(2026, 11, 10), 12)
+MID_NOVEMBER = at_sgt(date(2026, 11, 10), 12)  # a Tuesday
 
 
 def at(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
@@ -52,7 +52,7 @@ async def test_preview_shows_the_card_and_saves_and_sends_nothing(
         f"{PREVIEW_HEADER}\n"
         "\n"
         "<blockquote>"
-        "🧾 <b>November 2026</b>\n"
+        "🧾 <b>Invoice · Tue 10 Nov</b>\n"
         "🏸 2 sessions · court $30.00\n"
         "\n"
         "<b>Settle up</b>\n"
@@ -85,45 +85,37 @@ async def test_preview_matches_what_invoice_then_posts(
     statements = [
         call.params["chat_id"]
         for call in bot.telegram.calls_to("sendMessage")
-        if call.params["text"].startswith("🧾 <b>Your November 2026 statement</b>")
+        if call.params["text"].startswith("🧾 <b>Your statement · Tue 10 Nov</b>")
     ]
     assert statements == [111, 222]
-
-
-async def test_preview_early_in_the_month_shows_last_months_invoice(
-    bot: BotHarness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await seed(bot)
-    at(monkeypatch, at_sgt(date(2026, 11, 1), 8))
-
-    text = await preview(bot)
-
-    assert quoted_card(text).startswith("🧾 <b>October 2026</b>\n🏸 2 sessions · court $30.00")
 
 
 async def test_preview_counts_carried_lines_and_changes_nothing(
     bot: BotHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await seed(bot)
-    october = await invoice_for(bot, "2026-10", NOV_1)
+    ids = await seed(bot)
+    first = await invoice_at(bot, NOV_1)
+    await pay(bot, ids["carol"], ids["alice"], 500, NOV_1 + timedelta(days=14))
     await enable_dms(bot, 111, 222)
     edits = len(bot.telegram.calls_to("editMessageText"))
     at(monkeypatch, DEC_1)
 
     text = await preview(bot)
 
-    assert quoted_card(text).startswith("🧾 <b>November 2026</b>\n🏸 0 sessions · court $0.00")
+    assert quoted_card(text).startswith(
+        "🧾 <b>Invoice · Tue 1 Dec</b>\n🏸 0 sessions since Sun 1 Nov · court $0.00"
+    )
     assert text.splitlines()[-2:] == [
-        "↪️ 2 unpaid lines on the October 2026 invoice would be carried into this one.",
+        "↪️ 2 unpaid lines on the Sun 1 Nov invoice would be carried into this one.",
         "📬 Private statements would go to: alice, bob",
     ]
     assert await saved_rows(bot) == (1, 2, 3)
     async with bot.sessionmaker() as db:
         carried = await db.scalars(
-            select(InvoiceLine.carried_at).where(InvoiceLine.invoice_id == october.id)
+            select(InvoiceLine.carried_at).where(InvoiceLine.invoice_id == first.id)
         )
         assert list(carried) == [None, None]
-    assert len(bot.telegram.calls_to("editMessageText")) == edits  # October's card untouched
+    assert len(bot.telegram.calls_to("editMessageText")) == edits  # the first card untouched
     assert len(bot.telegram.sent_texts(GROUP_ID)) == 1
 
 
@@ -135,22 +127,23 @@ async def test_preview_when_everyone_is_square(
     text = await preview(bot)
 
     assert quoted_card(text) == (
-        "🧾 <b>November 2026</b>\n🏸 0 sessions · court $0.00\n\nEveryone is square 🎉"
+        "🧾 <b>Invoice · Tue 10 Nov</b>\n🏸 0 sessions · court $0.00\n\nEveryone is square 🎉"
     )
 
 
-async def test_preview_once_the_month_is_invoiced(
+async def test_preview_when_nothing_has_changed_since_the_last_invoice(
     bot: BotHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await seed(bot)
     at(monkeypatch, MID_NOVEMBER)
     await bot.send(text_update("/invoice", sender=ALICE, chat_id=ADMIN_ID))
+    at(monkeypatch, MID_NOVEMBER + timedelta(days=2))
 
     text = await preview(bot)
 
     assert text == (
-        "/invoice would post nothing: November 2026 already has an invoice. "
-        "New activity goes on next month's invoice."
+        "/invoice would post nothing: Nothing has changed since the Tue 10 Nov invoice, "
+        "so there's nothing new to post."
     )
 
 

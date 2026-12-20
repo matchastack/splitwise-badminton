@@ -1,6 +1,6 @@
 # splitwise-badminton
 
-A Telegram bot that tracks court bookings, attendance and shuttlecock batches for a badminton group, and posts a monthly settle-up. It replaces a hand-kept spreadsheet.
+A Telegram bot that tracks court bookings, attendance and shuttlecock batches for a badminton group, and posts a settle-up each time a shuttle batch is finished. It replaces a hand-kept spreadsheet.
 
 - Requirements: [`docs/requirements.md`](docs/requirements.md)
 - Task plan: [`tasks.md`](tasks.md)
@@ -12,7 +12,7 @@ A Telegram bot that tracks court bookings, attendance and shuttlecock batches fo
 - **Attendance:** as soon as a session is booked, the bot posts a card with **[✅ I'm in] [❌ I'm out]**, in reply to the pinned booking. 2 days before the session, at 10:00 Singapore time, it replies to the card tagging the members who haven't answered. People can change their answer until the session ends; no answer counts as out.
 - **Locking:** when the session ends, attendance locks and the bot posts the split. Everyone who played shares the court cost and gets hours added to the current shuttle batch (1 hour = 1 share).
 - **Shuttles:** whoever buys a tube records it by sending `/shuttle <price>` to the bot, and is recorded as the payer. The bot announces it in the group. It waits until the batch in use runs out; only one purchase can wait. When the admin runs `/shuttle_finished`, that batch closes and is split by hours played, and the waiting one takes over. Until it's in use, the buyer or the admin can cancel a purchase from its announcement, and the admin can correct any batch with `/shuttle_edit`.
-- **Monthly settle-up:** on the 1st of each month, at 10:00 Singapore time, the bot posts who pays whom, using the fewest transfers, with a **✅ paid** button on each line. Everyone who has opened a chat with the bot also gets a private statement.
+- **Settle-up:** whenever the admin finishes a shuttle batch, the bot posts an invoice: who pays whom, using the fewest transfers, with a **✅ paid** button on each line. It covers everything since the previous invoice, the finished batch's split included. If the batch is finished during a session it covers, the invoice waits until that session ends, so the split is final. Everyone who has opened a chat with the bot also gets a private statement. The admin can post one in between with `/invoice`.
 - **Admin corrections:** the admin makes them in a private chat with the bot, and every change is announced in the group.
 - **A normal group chat:** the group chats freely. The bot only posts its results there, and never deletes anyone's messages.
 
@@ -127,7 +127,7 @@ It prints the webhook URL when done. Run it again whenever a change adds or rena
 3. Send `/chatid` in the group. The bot replies with a negative number like `-1001234567890`. This is `GROUP_CHAT_ID`.
 4. Add `GROUP_CHAT_ID` in Vercel (**Settings → Environment Variables**) and **redeploy**. Add it to your `.env` too.
 5. Optional: in BotFather, use `/setjoingroups` → **Disable**, so nobody can add your bot to other groups. The bot ignores other chats anyway.
-6. Ask everyone to open a private chat with the bot and press **Start**. That's where they use it: they send it `/court`, `/shuttle` and the other commands there, and it posts the results in the group. The same chat is how monthly statements arrive. A command sent in the group gets a reply with a button that opens the chat.
+6. Ask everyone to open a private chat with the bot and press **Start**. That's where they use it: they send it `/court`, `/shuttle` and the other commands there, and it posts the results in the group. The same chat is how their statements arrive. A command sent in the group gets a reply with a button that opens the chat.
 
 > If Telegram ever converts the group to a *supergroup* (it does this for some settings changes), the group ID changes. As the admin, run `/chatid` in the group again and update `GROUP_CHAT_ID`.
 
@@ -135,10 +135,10 @@ It prints the webhook URL when done. Run it again whenever a change adds or rena
 
 On Vercel's free plan the cron runs **once a day**, at some point between 10:00 and 10:59 Singapore time. That's enough for the basics:
 - attendance reminders go out 2 days ahead;
-- the invoice is posted on the 1st;
+- an invoice goes out as soon as the admin finishes a shuttle batch;
 - taps after a session ends are refused at the exact end time either way.
 
-The only effect of a daily cron is that the "🔒 locked" summary can arrive up to a day late. To post it within about 15 minutes instead:
+The only effect of a daily cron is that some posts can arrive up to a day late: the "🔒 locked" summary, and the invoice for a batch finished during a session it covers, which waits for that session to end. To post them within about 15 minutes instead:
 
 1. Create a free account at [cron-job.org](https://cron-job.org) and add a cron job:
    - **URL:** `https://splitwise-badminton.vercel.app/api/cron`
@@ -146,7 +146,7 @@ The only effect of a daily cron is that the "🔒 locked" summary can arrive up 
    - **Advanced → Headers:** `Authorization` = `Bearer <your CRON_SECRET>`
 2. Save. Every step of the scheduler is safe to run any number of times, so the Vercel cron and cron-job.org can both run.
 
-Attendance reminders and the monthly invoice still wait until 10:00 Singapore time, so the extra runs don't post them just after midnight. To change that hour, edit `DAILY_POST_HOUR` in `badminton/domain/timeutil.py` and the Vercel cron in `vercel.json` (its schedule is in UTC, 8 hours behind Singapore).
+Attendance reminders still wait until 10:00 Singapore time, so the extra runs don't post them just after midnight. To change that hour, edit `DAILY_POST_HOUR` in `badminton/domain/timeutil.py` and the Vercel cron in `vercel.json` (its schedule is in UTC, 8 hours behind Singapore).
 
 ### 9. Check that it works
 
@@ -161,10 +161,9 @@ Attendance reminders and the monthly invoice still wait until 10:00 Singapore ti
    ```
 
    It should return `{"ok":true,"steps":{…}}`.
-6. Optional: as the admin, send `/invoice` to the bot. It posts a settle-up for the current month in the group right away.
-   - The scheduled run on the 1st skips a month that already has an invoice.
-   - In the first week of a month, before the scheduled run has posted the previous month's invoice, `/invoice` posts that one instead.
-   - Anything that happens after a manual invoice is included in the next one, because balances carry over.
+6. Optional: as the admin, send `/invoice` to the bot. It posts a settle-up in the group right away, without waiting for a shuttle batch to be finished.
+   - Anything that happens after it is included in the next invoice, because balances carry over. A batch finished before it is on it, so that batch posts no invoice of its own.
+   - If nothing has changed since the last invoice, it posts nothing.
    - To check it first, send `/invoice_preview`. It shows you the card `/invoice` would post and who would get a statement, without posting or saving anything.
 
 ### 10. Optional: carry over balances from Badminton.xlsx
@@ -193,7 +192,7 @@ If the group kept its accounts in the spreadsheet, carry everyone's balance over
    Before saving, it checks with the ledger that every balance moved by exactly its opening balance. Then it posts the balances in the group. Add `--no-announce` to skip the post.
 
 What it carries over:
-- **One opening balance per player:** Paid − Spend, rounded to cents so the balances still sum to zero. The history isn't copied; the sheet stays the record of it. The first monthly statement shows it as "Carried over from the spreadsheet".
+- **One opening balance per player:** Paid − Spend, rounded to cents so the balances still sum to zero. The history isn't copied; the sheet stays the record of it. The first statement shows it as "Carried over from the spreadsheet".
 - **The unused tube:** a shuttle row with no shares yet becomes the current shuttle batch. When the admin finishes it with `/shuttle_finished`, its buyer is credited and everyone is charged by hours played. Until then, its price isn't in its buyer's balance. Only the latest tube can be unused. If a court row is dated after it, fill in its shares first: those sessions played with it.
 
 It runs only once, and the dry run is refused in the same cases as `--apply`, changing nothing. It refuses when the bot already has:
@@ -270,9 +269,9 @@ From then on, cards, booking records, announcements and invoices go to the new g
 - **🗑 Cancel purchase:** remove a waiting purchase with `/shuttle_edit`.
 - **Pins:** the new group only gets pins for bookings made after the move.
 
-**Pick a quiet moment:** when no sessions are booked, ideally once the month's invoice is paid. Then nothing live is left behind.
+**Pick a quiet moment:** when no sessions are booked, ideally once the latest invoice is paid. Then nothing live is left behind.
 
-**Keep the bot in the old group for a while,** until the sessions whose cards are there have ended and the next month's invoice is out: the bot still updates its cards there. If it leaves sooner, those sessions' "🔒 locked" summaries never post (the scheduler logs an error on every run), and the first invoice after the move goes out without its private statements. Balances are right either way.
+**Keep the bot in the old group for a while,** until the sessions whose cards are there have ended and the next invoice is out: the bot still updates its cards there. If it leaves sooner, those sessions' "🔒 locked" summaries never post (the scheduler logs an error on every run), and the first invoice after the move goes out without its private statements. Balances are right either way.
 
 ## Commands
 
@@ -283,17 +282,17 @@ From then on, cards, booking records, announcements and invoices go to the new g
 | `/balance` | member | private chat | Your balance, shuttle hours so far, a waiting shuttle batch and unpaid settle-ups |
 | `/upcoming` | member | private chat | Booked sessions, each with a link to its attendance card |
 | `/name <name>` | member | private chat | Change the name the bot shows for you |
-| `/start` | member | private chat | Turn on monthly statements |
+| `/start` | member | private chat | Turn on private statements, sent with each invoice |
 | `/help` | member | private chat | What the bot can do |
 | `/chatid` | anyone (in other groups once `GROUP_CHAT_ID` is set: admin) | anywhere | Show the chat ID (setup) |
 | `/shuttle <price>` | admin | private chat | As above, but you pick who paid |
-| `/shuttle_finished` | admin | private chat | Finish the current shuttle batch; the waiting one takes over |
+| `/shuttle_finished` | admin | private chat | Finish the current shuttle batch; the waiting one takes over, and the invoice is posted |
 | `/shuttle_edit` | admin | private chat | Fix a shuttle batch's price or payer, remove a waiting one, or undo `/shuttle_finished` |
 | `/edit` | admin | private chat | Fix a session's attendance or bookings, or cancel it |
 | `/settle` | admin | private chat | Record a payment made outside the bot |
 | `/addmember <name>` | admin | private chat | Add a guest who isn't on Telegram |
 | `/members` | admin | private chat | Rename or deactivate members; link a guest to their Telegram account |
-| `/invoice` | admin | private chat | Post this month's settle-up now |
+| `/invoice` | admin | private chat | Post a settle-up now, without finishing a shuttle batch |
 | `/invoice_preview` | admin | private chat | See what `/invoice` would post, without posting or saving anything |
 
 A member is someone in the group: in a private chat, the bot only answers them and the admin, and tells anyone else it's for the group's members. Any of these commands sent in the group, the admin's too, gets a reply saying to send it privately, with a button that opens the chat. Announcements still go to the group.

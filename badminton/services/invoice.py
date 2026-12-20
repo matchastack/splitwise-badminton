@@ -1,9 +1,10 @@
-"""Monthly invoices (FR-INV-1 to FR-INV-3, FR-INV-6 to FR-INV-8).
+"""Invoices (FR-INV-1 to FR-INV-3, FR-INV-6 to FR-INV-8).
 
-An invoice is generated once per period. Its settle-up lines come from all-time
-balances by fewest transfers; each member's closing balance is stored so the next
-statement can show corrections as adjustments. When a new invoice is generated, the
-previous one's unpaid lines are marked as carried into it.
+An invoice is generated when a shuttle batch is finished, or with /invoice. Its
+settle-up lines come from all-time balances by fewest transfers; each member's closing
+balance is stored so the next statement can show corrections as adjustments. When a new
+invoice is generated, the previous one's unpaid lines are marked as carried into it.
+Invoices are named by the day they were made, e.g. "Sun 20 Dec".
 
 ``plan_invoice`` works out what generating would save without writing anything, so
 ``/invoice_preview`` shows exactly what ``/invoice`` would post.
@@ -16,19 +17,26 @@ import html
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import delete, select, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import delete, exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
 from badminton.config import Settings
-from badminton.db.models import Invoice, InvoiceBalance, InvoiceLine, Member, Transfer
+from badminton.db.models import (
+    Invoice,
+    InvoiceBalance,
+    InvoiceLine,
+    Member,
+    ShuttleBatch,
+    Transfer,
+)
 from badminton.domain.ledger import Ledger
 from badminton.domain.money import fmt_sgd
 from badminton.domain.settle import Payment, simplify_debts
 from badminton.domain.statement import group_totals
-from badminton.domain.timeutil import fmt_hours, fmt_period
+from badminton.domain.timeutil import fmt_date, fmt_hours, sgt_date
 from badminton.services.members import mention_html
 from badminton.services.notify import announce
 from badminton.services.repo import load_ledger
@@ -45,17 +53,40 @@ async def previous_invoice(db: AsyncSession, before: Invoice | None = None) -> I
     return await db.scalar(query.limit(1))
 
 
+def invoice_date(moment: datetime) -> str:
+    """The name of the invoice made at ``moment``: the day, e.g. ``Sun 20 Dec``."""
+    return fmt_date(sgt_date(moment))
+
+
+async def reported_balances(db: AsyncSession, invoice: Invoice) -> dict[int, int]:
+    """Each member's closing balance as ``invoice`` reported it (FR-INV-7)."""
+    rows = await db.scalars(select(InvoiceBalance).where(InvoiceBalance.invoice_id == invoice.id))
+    return {row.member_id: row.balance_cents for row in rows}
+
+
 @dataclass(frozen=True)
 class InvoicePlan:
-    """What generating the invoice for ``period`` would save, worked out without saving
+    """What generating the invoice at ``now`` would save, worked out without saving
     anything."""
 
-    period: str
+    now: datetime
     previous: Invoice | None  # the invoice whose unpaid lines this one would carry
+    reported: dict[int, int]  # the closing balances ``previous`` reported
     ledger: Ledger
     members: dict[int, Member]
     summary: str  # the card header
     payments: tuple[Payment, ...]  # the settle-up lines
+
+    @property
+    def unchanged(self) -> bool:
+        """Whether this invoice would only repeat the previous one: nothing has happened
+        since it, and nothing it covered was corrected, so every balance is as it reported."""
+        if self.previous is None:
+            return False
+        if any(entry.at > self.previous.created_at for entry in self.ledger.entries):
+            return False
+        members = self.ledger.balances.keys() | self.reported.keys()
+        return all(self.ledger.balance(m) == self.reported.get(m, 0) for m in members)
 
     def line_views(self) -> list[LineView]:
         """The settle-up lines as the new card would show them: all open. The lines are
@@ -75,38 +106,29 @@ class InvoicePlan:
         ]
 
 
-async def plan_invoice(db: AsyncSession, *, period: str, now: datetime) -> InvoicePlan:
-    """The invoice for ``period`` as ``generate_invoice`` would create it at ``now``."""
+async def plan_invoice(db: AsyncSession, *, now: datetime) -> InvoicePlan:
+    """The invoice as ``generate_invoice`` would create it at ``now``."""
     previous = await previous_invoice(db)
     ledger = await load_ledger(db, now)
     members = {m.id: m for m in await db.scalars(select(Member))}
     return InvoicePlan(
-        period=period,
+        now=now,
         previous=previous,
+        reported=await reported_balances(db, previous) if previous is not None else {},
         ledger=ledger,
         members=members,
-        summary=_summary(period, ledger, previous, members),
+        summary=_summary(now, ledger, previous, members),
         payments=tuple(simplify_debts(ledger.balances)),
     )
 
 
-async def generate_invoice(db: AsyncSession, *, period: str, now: datetime) -> Invoice | None:
-    """Create the invoice for ``period``, or return None if it already exists.
-
-    The period is claimed with INSERT … ON CONFLICT DO NOTHING, so concurrent runs
-    can't both create it.
-    """
-    plan = await plan_invoice(db, period=period, now=now)
-    invoice_id = await db.scalar(
-        insert(Invoice)
-        .values(period=period, created_at=now)
-        .on_conflict_do_nothing(index_elements=[Invoice.period])
-        .returning(Invoice.id)
-    )
-    if invoice_id is None:
-        return None
-    invoice = await db.get(Invoice, invoice_id)
-    invoice.summary = plan.summary
+async def generate_invoice(db: AsyncSession, plan: InvoicePlan) -> Invoice:
+    """Save ``plan`` as the latest invoice, and carry the previous one's unpaid lines into
+    it. The caller claims what it invoices first (``claim_finished_batches``), so two runs
+    can't both invoice the same finished batch."""
+    invoice = Invoice(summary=plan.summary, created_at=plan.now)
+    db.add(invoice)
+    await db.flush()
 
     for payment in plan.payments:
         db.add(
@@ -122,17 +144,41 @@ async def generate_invoice(db: AsyncSession, *, period: str, now: datetime) -> I
 
     if plan.previous is not None:
         for line in await unpaid_lines(db, plan.previous):
-            line.carried_at = now
+            line.carried_at = plan.now
     await db.flush()
     return invoice
 
 
-async def discard_invoice(db: AsyncSession, invoice_id: int, previous_id: int | None) -> None:
-    """Undo ``generate_invoice`` after its card couldn't be posted, so the period can be
-    invoiced again. The previous invoice's lines are no longer carried."""
+async def claim_finished_batches(db: AsyncSession, now: datetime) -> list[int]:
+    """Mark the shuttle batches finished by ``now`` that no invoice has claimed yet as
+    invoiced, and return their IDs. A batch is finished once a later-starting one is in
+    use. The rows stay locked until the caller commits, so a concurrent run claims none
+    of them."""
+    later = aliased(ShuttleBatch)
+    finished = exists().where(later.starts_at > ShuttleBatch.starts_at, later.opened_at <= now)
+    claimed = await db.scalars(
+        update(ShuttleBatch)
+        .where(ShuttleBatch.invoiced_at.is_(None), ShuttleBatch.opened_at <= now, finished)
+        .values(invoiced_at=now)
+        .returning(ShuttleBatch.id)
+        .execution_options(synchronize_session=False)
+    )
+    return sorted(claimed)
+
+
+async def discard_invoice(
+    db: AsyncSession, invoice_id: int, previous_id: int | None, batch_ids: list[int]
+) -> None:
+    """Undo ``generate_invoice`` after its card couldn't be posted, so it can be posted
+    again: the previous invoice's lines are no longer carried, and the batches it claimed
+    await an invoice again."""
     if previous_id is not None:
         await db.execute(
             update(InvoiceLine).where(InvoiceLine.invoice_id == previous_id).values(carried_at=None)
+        )
+    if batch_ids:
+        await db.execute(
+            update(ShuttleBatch).where(ShuttleBatch.id.in_(batch_ids)).values(invoiced_at=None)
         )
     await db.execute(delete(InvoiceLine).where(InvoiceLine.invoice_id == invoice_id))
     await db.execute(delete(InvoiceBalance).where(InvoiceBalance.invoice_id == invoice_id))
@@ -140,13 +186,15 @@ async def discard_invoice(db: AsyncSession, invoice_id: int, previous_id: int | 
 
 
 def _summary(
-    period: str, ledger: Ledger, previous: Invoice | None, members: dict[int, Member]
+    now: datetime, ledger: Ledger, previous: Invoice | None, members: dict[int, Member]
 ) -> str:
     totals = group_totals(ledger, since=previous.created_at if previous else None)
     count = len(totals.session_ids)
     sessions = f"{count} session{'s' if count != 1 else ''}"
+    if previous is not None:
+        sessions += f" since {invoice_date(previous.created_at)}"
     lines = [
-        f"🧾 <b>{fmt_period(period)}</b>",
+        f"🧾 <b>Invoice · {invoice_date(now)}</b>",
         f"🏸 {sessions} · court {fmt_sgd(totals.court_cents)}",
     ]
     for batch in totals.batches_closed:
@@ -250,7 +298,7 @@ def card_text(
         if view.state == PAID:
             lines.append(f"✅ <s>{transfer}</s>")
         elif view.state == CARRIED:
-            where = f" into {html.escape(carried_into)}" if carried_into else ""
+            where = f" into the {html.escape(carried_into)} invoice" if carried_into else ""
             lines.append(f"↪️ {transfer} (carried{where})")
         else:
             lines.append(f"• {transfer}")
