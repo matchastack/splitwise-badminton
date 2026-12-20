@@ -25,6 +25,7 @@ from badminton.services.invoice import (
     discard_invoice,
     generate_invoice,
     invoice_date,
+    lock_invoices,
     plan_invoice,
     publish_invoice,
     refresh_invoice_card,
@@ -59,11 +60,11 @@ async def post_batch_invoice(
 ) -> Invoice | None:
     """Post the invoice for the shuttle batches finished since the last invoice
     (FR-INV-1), once every session they cover has ended. None if no finished batch awaits
-    one, if such a session is still in progress, or if a concurrent run claimed them."""
-    if not await sessions_over(db, now):
-        return None
-    batch_ids = await claim_finished_batches(db, now)
+    one, if such a session is still in progress, or if a run before this one claimed them."""
+    await lock_invoices(db)
+    batch_ids = await claim_finished_batches(db, now) if await sessions_over(db, now) else []
     if not batch_ids:
+        await db.rollback()  # releases the lock
         return None
     return await _post(bot, db, settings, await plan_invoice(db, now=now), batch_ids)
 
@@ -72,12 +73,14 @@ async def run_invoice(
     bot: Bot, db: AsyncSession, settings: Settings, *, now: datetime
 ) -> Invoice | None:
     """/invoice: post an invoice now (FR-INV-1). The batches finished since the last
-    invoice are on it, so they post none of their own. None if it would only repeat the
-    last invoice, because nothing has changed since."""
-    batch_ids = await claim_finished_batches(db, now)
+    invoice are on it, so they post none of their own; unless a session they cover is still
+    on, as their split isn't final yet: they keep their own invoice for when it ends. None
+    if it would only repeat the last invoice, because nothing has changed since."""
+    await lock_invoices(db)
+    batch_ids = await claim_finished_batches(db, now) if await sessions_over(db, now) else []
     plan = await plan_invoice(db, now=now)
     if plan.unchanged:
-        await db.rollback()  # releases the claim
+        await db.rollback()  # releases the claim and the lock
         return None
     return await _post(bot, db, settings, plan, batch_ids)
 
@@ -87,7 +90,8 @@ async def _post(
 ) -> Invoice:
     """Save ``plan`` along with the batches it claimed, post its card, mark the previous
     invoice's unpaid lines as carried into it and send the statements. If the card can't be
-    posted, the invoice is discarded and the batches released, so the next run tries again."""
+    posted, the invoice is discarded and the batches released, so the next run tries again.
+    Committing the invoice releases ``lock_invoices``, before any Telegram call."""
     previous = plan.previous
     previous_id = previous.id if previous is not None else None
     invoice = await generate_invoice(db, plan)

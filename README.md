@@ -162,7 +162,7 @@ Attendance reminders still wait until 10:00 Singapore time, so the extra runs do
 
    It should return `{"ok":true,"steps":{…}}`.
 6. Optional: as the admin, send `/invoice` to the bot. It posts a settle-up in the group right away, without waiting for a shuttle batch to be finished.
-   - Anything that happens after it is included in the next invoice, because balances carry over. A batch finished before it is on it, so that batch posts no invoice of its own.
+   - Anything that happens after it is included in the next invoice, because balances carry over. A batch finished before it is on it, so that batch posts no invoice of its own; unless a session it covers is still being played, as its split isn't final yet: its own invoice still follows when that session ends.
    - If nothing has changed since the last invoice, it posts nothing.
    - To check it first, send `/invoice_preview`. It shows you the card `/invoice` would post and who would get a statement, without posting or saving anything.
 

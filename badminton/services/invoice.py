@@ -17,7 +17,7 @@ import html
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import delete, exists, select, update
+from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
@@ -44,6 +44,19 @@ from badminton.services.repo import load_ledger
 OPEN = "open"
 PAID = "paid"
 CARRIED = "carried"
+
+# The key of the advisory lock that runs making an invoice take turns on (see
+# ``lock_invoices``). It's arbitrary: nothing else in the app takes advisory locks.
+INVOICE_LOCK = 58_000_001
+
+
+async def lock_invoices(db: AsyncSession) -> None:
+    """Wait for any other run that is making an invoice, or changing which finished batches
+    await one, then hold this until the transaction ends. Runs go one at a time, so each
+    sees the invoice the run before made as the previous one, and two runs can't both make
+    an invoice from the same previous one. The lock is transaction-scoped, which works with
+    Neon's pooled connections."""
+    await db.execute(select(func.pg_advisory_xact_lock(INVOICE_LOCK)))
 
 
 async def previous_invoice(db: AsyncSession, before: Invoice | None = None) -> Invoice | None:
@@ -124,8 +137,8 @@ async def plan_invoice(db: AsyncSession, *, now: datetime) -> InvoicePlan:
 
 async def generate_invoice(db: AsyncSession, plan: InvoicePlan) -> Invoice:
     """Save ``plan`` as the latest invoice, and carry the previous one's unpaid lines into
-    it. The caller claims what it invoices first (``claim_finished_batches``), so two runs
-    can't both invoice the same finished batch."""
+    it. The caller holds ``lock_invoices`` from before it made the plan until it commits,
+    so the plan's previous invoice is still the latest."""
     invoice = Invoice(summary=plan.summary, created_at=plan.now)
     db.add(invoice)
     await db.flush()

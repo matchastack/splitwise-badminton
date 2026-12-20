@@ -356,14 +356,13 @@ async def _reopen(
 ) -> str | None:
     batch = await db.get(ShuttleBatch, draft.data["batch_id"])
     started = batch.starts_at
-    finished = await previous_batch(db, batch)
-    invoiced = finished is not None and finished.invoiced_at is not None
     try:
-        previous = await reopen(db, batch)
+        reopened = await reopen(db, batch)
     except ReopenRefused as refusal:
         update_data(draft, screen="menu", previous_id=None)
         await _show(context, db, draft)
         return str(refusal)
+    previous = reopened.previous
     admin = await upsert_from_telegram(db, update.effective_user)
     audit.record(
         db,
@@ -383,7 +382,7 @@ async def _reopen(
             f"↩️ Admin undid finishing batch #{previous.id}: it's in use again, and its split "
             f"is withdrawn. Batch {describe(batch, names)} is waiting again."
         )
-        if invoiced:
+        if reopened.was_invoiced:
             text += f" {SPLIT_STILL_INVOICED}"
     else:
         text = (

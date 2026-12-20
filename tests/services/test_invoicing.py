@@ -12,12 +12,13 @@ from badminton.bot.handlers import invoice as invoice_handlers
 from badminton.bot.handlers.invoice import POSTED
 from badminton.db.models import Attendance, Booking, Invoice, Session, ShuttleBatch
 from badminton.domain.timeutil import at_sgt
-from badminton.services.invoice import claim_finished_batches
+from badminton.services.invoice import claim_finished_batches, lock_invoices
 from badminton.services.invoicing import invoice_finished_batches
+from badminton.services.shuttle import reopen
 from badminton.services.tick import TickContext
 from tests.conftest import TEST_SETTINGS, BotHarness
 from tests.fake_telegram import ADMIN_ID, GROUP_ID, text_update, user
-from tests.services.test_invoice import NOV_1, pay, seed
+from tests.services.test_invoice import DEC_1, NOV_1, invoice_at, pay, seed
 from tests.services.test_statements import dms, enable_dms
 
 ALICE = user(ADMIN_ID, "alice", "alice_handle")
@@ -187,21 +188,67 @@ async def test_two_runs_cannot_both_claim_a_finished_batch(bot: BotHarness) -> N
         assert await other == []
 
 
-async def test_invoice_command_settles_a_batch_still_waiting_for_its_invoice(
+async def test_invoice_runs_at_once_make_one_invoice(bot: BotHarness) -> None:
+    """A repeated /invoice: the runs take turns, so the second sees the first's invoice and
+    has nothing new to post."""
+    ids = await seed(bot)
+    await invoice_at(bot, NOV_1)
+    await pay(bot, ids["carol"], ids["alice"], 500, NOV_1 + timedelta(days=1))
+
+    async with bot.sessionmaker() as other:
+        await lock_invoices(other)  # another run, part-way through
+        runs = [asyncio.create_task(invoice_at(bot, DEC_1)) for _ in range(2)]
+        await asyncio.sleep(0.3)
+        assert not any(run.done() for run in runs)  # they wait their turn
+        await other.rollback()
+    made = [invoice for invoice in await asyncio.gather(*runs) if invoice is not None]
+
+    assert len(made) == 1
+    assert len(await invoices(bot)) == 2
+    assert len(cards(bot)) == 2
+
+
+async def test_invoice_command_leaves_a_batch_whose_session_is_on_its_own_invoice(
     bot: BotHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """/invoice while a finished batch's session is still on: the batch's split is on it,
-    so the batch posts no invoice of its own when the session ends."""
+    """/invoice while a finished batch's session is still on doesn't claim the batch, whose
+    split isn't final: its own invoice still follows once the session ends."""
     ids = await seed(bot)
     await play(bot, at_sgt(OCT_20, 20), ids["alice"], [ids["bob"], ids["carol"]])
     first, _ = await finished_batch(bot, ids)
     at(monkeypatch, at_sgt(OCT_20, 21, 30))
 
     await bot.send(text_update("/invoice", sender=ALICE, chat_id=ADMIN_ID))
+    assert len(await invoices(bot)) == 1
+    assert (await invoiced_at(bot))[first] is None
+
     await tick(bot, at_sgt(OCT_20, 22, 15))
 
-    assert len(await invoices(bot)) == 1
-    assert (await invoiced_at(bot))[first] == at_sgt(OCT_20, 21, 30)
+    assert len(await invoices(bot)) == 2
+    assert (await invoiced_at(bot))[first] == at_sgt(OCT_20, 22, 15)
+    assert cards(bot)[-1].splitlines()[1] == "🏸 1 session since Tue 20 Oct · court $15.00"
+
+
+async def test_undoing_a_finish_while_an_invoice_claims_it_clears_the_claim(
+    bot: BotHarness,
+) -> None:
+    """The undo waits for the invoice run, then sees and clears its claim: the batch is in
+    use again, and finishing it again will invoice it again."""
+    ids = await seed(bot)
+    first, second = await finished_batch(bot, ids)
+
+    async with bot.sessionmaker() as run, bot.sessionmaker() as undo:
+        await lock_invoices(run)
+        assert await claim_finished_batches(run, FINISHED) == [first]
+        undoing = asyncio.create_task(reopen(undo, await undo.get(ShuttleBatch, second)))
+        await asyncio.sleep(0.3)
+        assert not undoing.done()  # it waits for the invoice run
+        await run.commit()
+        reopened = await undoing
+        await undo.commit()
+
+    assert (reopened.previous.id, reopened.was_invoiced) == (first, True)
+    assert await invoiced_at(bot) == {first: None, second: None}
 
 
 async def test_invoice_command_posts_nothing_if_nothing_has_changed(

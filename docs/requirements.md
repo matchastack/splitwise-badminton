@@ -267,7 +267,8 @@ Worked examples:
 - **FR-INV-1:**
   - When the admin finishes a shuttle batch (FR-SH-2), the bot must generate an invoice, once only. It covers everything since the previous invoice, the finished batch's split included.
   - If a session the finished batch covers is still in progress, the invoice waits until it ends, so that the split is final. The first scheduled run after it ends posts it (FR-OPS-2), as it does an invoice whose card Telegram failed to post.
-  - The admin can also generate one at any time with `/invoice`. It includes any batch finished since the previous invoice, which then posts no invoice of its own. If nothing has changed since the previous invoice (no new activity, and no correction to what it covered), `/invoice` posts nothing.
+  - The admin can also generate one at any time with `/invoice`. It includes any batch finished since the previous invoice, which then posts no invoice of its own; unless a session that batch covers is still in progress, as its split isn't final: its own invoice still follows when the session ends. If nothing has changed since the previous invoice (no new activity, and no correction to what it covered), `/invoice` posts nothing.
+  - Invoices are made one at a time, so two runs at once (a repeated `/invoice`, the tick, a finish) can't both make one from the same previous invoice. Undoing a finish waits for a run that is invoicing that batch (FR-SH-7).
 - **FR-INV-2:**
   - The settle-up is computed from all-time balances by **fewest transfers**: greedily match the biggest debtor with the biggest creditor.
   - Amounts under $1.00 are skipped and carry forward.
